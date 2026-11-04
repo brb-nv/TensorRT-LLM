@@ -616,6 +616,7 @@ def test_context_model_capacity_profile_uses_real_dummy_requests(
     is_warmup: bool, has_transceiver: bool
 ) -> None:
     from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.llm_request import executor_request_to_llm_request
 
     model_engine = types.SimpleNamespace(
@@ -658,7 +659,7 @@ def test_context_model_capacity_profile_uses_real_dummy_requests(
     if not has_transceiver:
         executor.kv_cache_transceiver = None
     executor.max_beam_width = 1
-    executor.kv_cache_manager = None
+    executor.kv_cache_manager = Mock(spec=KVCacheManagerV2)
     executor.sampler = Mock()
     executor._configure_csa2_remote_tail = types.MethodType(
         PyExecutor._configure_csa2_remote_tail, executor
@@ -1270,6 +1271,7 @@ def test_free_request_resources_releases_target_and_draft_model_state() -> None:
     executor.model_engine = types.SimpleNamespace(model=target)
     executor.draft_model_engine = types.SimpleNamespace(model=draft)
     executor.resource_manager = Mock()
+    executor.kv_connector_manager = None
     executor._prefetched_request_ids = {41}
     executor.enable_attention_dp = False
     executor._disagg_coordinator = Mock()
@@ -2141,6 +2143,7 @@ def test_getter_methods(mock_executor):
 
 def _make_executor_with_kv_cache_manager(kv_cache_manager: object | None) -> PyExecutor:
     executor = PyExecutor.__new__(PyExecutor)
+    executor.kv_cache_transceiver = None
     executor.kv_connector_manager = None
     executor.dense_dwdp_manager = None
     executor.resource_manager = Mock()
@@ -3652,6 +3655,9 @@ def _make_adp_executor(
     tp_size: int = 2,
 ) -> PyExecutor:
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor._num_skipped_forward_ctx_chunks = 0
+    executor._num_reverted_ctx_tokens = 0
     executor.enable_attention_dp = enable_attention_dp
     executor.kv_cache_transceiver = kv_cache_transceiver
     executor.is_warmup = is_warmup
@@ -4905,7 +4911,7 @@ def test_pad_empty_batch_dummy_is_excluded_from_gen_alloc_revert():
     assert reverted == [real_gen_request]
 
 
-def test_revert_gen_alloc_gives_back_both_pools_under_joint_reuse():
+def test_revert_gen_alloc_gives_back_both_pools_under_joint_reuse() -> None:
     # The V2 scheduler grows both pools together, so a skipped batch hands both
     # back. Attention DP keeps one unified pool and never reaches this pairing.
     stub = object.__new__(PyExecutor)
@@ -5362,7 +5368,7 @@ def test_sleep_rebuild_waits_for_all_tagged_dependencies(
 
 
 class TestPendingTransferResponseFlush:
-    def test_rank_local_fatal_error_does_not_issue_adp_response_gather(self):
+    def test_rank_local_fatal_error_does_not_issue_adp_response_gather(self) -> None:
         """A lone fatal rank must fail locally rather than desynchronize TP."""
         executor = object.__new__(PyExecutor)
         executor.kv_connector_manager = None
@@ -5392,7 +5398,7 @@ class TestPendingTransferResponseFlush:
         executor._enqueue_responses.assert_not_called()
         executor.executor_request_queue.enqueue_shutdown_request.assert_called_once_with()
 
-    def test_adp_flush_participates_with_an_empty_response_list(self):
+    def test_adp_flush_participates_with_an_empty_response_list(self) -> None:
         """Ranks without an error still join the synchronized response gather."""
         executor = object.__new__(PyExecutor)
         executor.kv_connector_manager = None
@@ -5406,7 +5412,7 @@ class TestPendingTransferResponseFlush:
 
         executor._enqueue_responses.assert_called_once_with([])
 
-    def test_flush_delivers_and_clears_buffered_responses(self):
+    def test_flush_delivers_and_clears_buffered_responses(self) -> None:
         executor = object.__new__(PyExecutor)
         executor.kv_connector_manager = None
         executor.dense_dwdp_manager = None
@@ -5421,7 +5427,7 @@ class TestPendingTransferResponseFlush:
         executor._enqueue_responses.assert_called_once_with(responses)
         assert executor._pending_transfer_responses == []
 
-    def test_rank_zero_keeps_result_queue_until_buffered_error_flushes(self):
+    def test_rank_zero_keeps_result_queue_until_buffered_error_flushes(self) -> None:
         """A queued client receives a rank-0 ADP error before cleanup."""
         executor = object.__new__(PyExecutor)
         executor.kv_connector_manager = None
@@ -6178,3 +6184,12 @@ def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() 
     executor._handle_responses(emit_first_iter=False)
     assert len(executor._response_channel.responses[42]) == 2
     assert executor._terminate_request.call_count == 1
+
+
+@pytest.mark.parametrize("route", ["transceiver", "connector"])
+def test_completion_reservation_routes_cannot_rebalance_pools(route: str) -> None:
+    executor = object.__new__(PyExecutor)
+    executor.enable_kv_pool_rebalance = True
+    executor.kv_cache_transceiver = Mock() if route == "transceiver" else None
+    executor.kv_connector_manager = Mock() if route == "connector" else None
+    assert not executor._can_pause_for_rebalance()
