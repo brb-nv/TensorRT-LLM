@@ -145,6 +145,14 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<L
 
 KvCache::~KvCache()
 {
+    // A closed cache that no Batch holds has nothing left to release, so it skips close() and the
+    // API lock it takes. Finalizing it then cannot wait on a lock holder, such as a lossless
+    // host-drop eviction that is itself waiting for the thread running this destructor. close() has
+    // already taken it out of the living caches, so a sleep transition cannot visit it either.
+    if (mClosed.load(std::memory_order_acquire) && mBatch == nullptr)
+    {
+        return;
+    }
     // A sleep transition may already be visiting this cache, even if another manager has poisoned KVCM2.
     OptionalGilRelease const gilRelease;
     auto const apiLock = mManager->lockExclusive();
@@ -1341,6 +1349,7 @@ void KvCache::close()
         mGroupHistoryLengths.clear();
     }
     mStatus = Status::CLOSED;
+    mClosed.store(true, std::memory_order_release);
     _onPageStorageChanged();
     mManager->unregisterKvCache(this);
 }
