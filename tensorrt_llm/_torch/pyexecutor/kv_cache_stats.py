@@ -187,8 +187,8 @@ class KVCacheV2IterationStatsReport:
     connector_cached_tokens: int | None = None
     storage_stats: list[dict[str, int | tuple[int, ...]]] = field(default_factory=list)
     num_conversations: int | None = None
-    # Local reuse a whole-block KV connector's alignment gave up for requests admitted during this
-    # iteration, as (tokens the connector then served, tokens recomputed). None without alignment.
+    # Local reuse forfeited to KV connector block alignment this iteration, as
+    # (tokens the connector served, tokens recomputed). None without alignment.
     alignment_forfeited_tokens: tuple[int, int] | None = None
 
 
