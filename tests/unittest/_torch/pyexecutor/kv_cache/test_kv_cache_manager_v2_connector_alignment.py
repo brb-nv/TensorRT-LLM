@@ -20,6 +20,7 @@ then aligns the match down to a boundary, after applying the backoff.
 """
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -97,6 +98,39 @@ def test_external_prefix_keeps_native_lookahead(backoff: int, matched: int, expe
     assert manager._connector_safe_prefix_end(request, matched) == expected
 
 
+def _forfeit_manager() -> KVCacheManagerV2:
+    """A whole-block connector's manager with what releasing and updating a context request reads."""
+    connector = Mock(capacity_only=False, requires_block_aligned_reuse=True)
+    connector.has_pending_load.return_value = False
+    manager = _manager(backoff=1, partial_reuse=False, connector=connector)
+    manager._alignment_forfeited_served_tokens = 0
+    manager._alignment_forfeited_recomputed_tokens = 0
+    manager._pending_preemption = {}
+    manager.conversation_manager = None
+    manager._waiter_snapshot_points = None
+    for name in (
+        "_allocated_draft_lens",
+        "_retained_generation_allocations",
+        "_inflight_draft_lens",
+        "_fresh_pages_filled",
+        "_disagg_receive_ready",
+        "_allocation_ready",
+    ):
+        setattr(manager, name, {})
+    manager._request_stats_enabled_ids = set()
+    manager._on_allocation_stream = set()
+    manager._keep_growth_block = False
+    manager._defer_close_enabled = False
+    manager._host_history_reservations = None
+    manager._remove_kv_cache = lambda request_id: manager.kv_cache_map.pop(request_id, None)
+    manager.kv_cache_type = None
+    manager.enable_block_reuse = False
+    manager._commit_branch_snapshots = False
+    manager.block_reuse_policy = None
+    manager.try_commit_blocks = Mock()
+    return manager
+
+
 @pytest.mark.parametrize(
     "unaligned_end, local_end, served_end, expected",
     [
@@ -115,13 +149,45 @@ def test_alignment_forfeit_is_split_by_what_the_connector_served(
     served_end: int,
     expected: tuple[int, int],
 ) -> None:
-    manager = _manager(backoff=1, partial_reuse=False, connector=_connector(True))
-    manager._alignment_forfeited_served_tokens = 0
-    manager._alignment_forfeited_recomputed_tokens = 0
+    manager = _forfeit_manager()
     kv_cache = SimpleNamespace(_get_num_reusable_tokens_before_alignment=lambda: unaligned_end)
+    request = SimpleNamespace(py_request_id=7)
 
-    manager._record_alignment_forfeit(kv_cache, local_end, served_end)
+    manager._record_alignment_forfeit(request, kv_cache, local_end, served_end)
+    manager._settle_alignment_forfeit(request)
 
     assert manager._take_alignment_forfeit() == expected
     # Taking the counts resets them.
     assert manager._take_alignment_forfeit() == (0, 0)
+
+
+def test_alignment_forfeit_of_a_failed_offer_counts_only_its_retry() -> None:
+    """A failed load's served tokens are not counted; its local retry counts them as recomputed."""
+    manager = _forfeit_manager()
+    kv_cache = SimpleNamespace(
+        _get_num_reusable_tokens_before_alignment=lambda: 383,
+        is_active=True,
+        resize=lambda *args, **kwargs: True,
+        enable_swa_scratch_reuse=True,
+    )
+    request = SimpleNamespace(
+        py_request_id=7,
+        is_dummy_request=False,
+        context_remaining_length=0,
+        context_current_position=383,
+    )
+    manager.kv_cache_map = {7: kv_cache}
+    batch = SimpleNamespace(context_requests=[request])
+
+    # 383 tokens align down to 256 and the connector offers the 127 past it.
+    manager._record_alignment_forfeit(request, kv_cache, 256, 512)
+    assert manager._take_alignment_forfeit() == (0, 0)
+
+    # The load fails: the request is released before any forward and retried locally.
+    manager.free_resources(request)
+    assert manager._take_alignment_forfeit() == (0, 0)
+    manager.kv_cache_map = {7: kv_cache}
+    manager._record_alignment_forfeit(request, kv_cache, 256, 256)
+    manager.update_context_resources(batch)
+
+    assert manager._take_alignment_forfeit() == (0, 127)
