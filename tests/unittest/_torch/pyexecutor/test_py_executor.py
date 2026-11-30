@@ -4937,7 +4937,7 @@ def test_revert_gen_alloc_gives_back_both_pools_under_joint_reuse() -> None:
 @pytest.mark.parametrize("capacity_only", [False, True])
 @pytest.mark.parametrize("reported", [False, True])
 def test_skipped_context_chunk_keeps_pages_a_moving_connector_was_told_about(
-    reported: bool, capacity_only: bool
+    monkeypatch: pytest.MonkeyPatch, reported: bool, capacity_only: bool
 ) -> None:
     # Shrinking a reported context allocation frees pages the connector still
     # addresses, and a same-length retry would not report their replacements.
@@ -4953,6 +4953,8 @@ def test_skipped_context_chunk_keeps_pages_a_moving_connector_was_told_about(
     scheduled_batch = ScheduledRequests()
     scheduled_batch.append_context_request(context_request)
     assert scheduled_batch.context_requests == [context_request]
+    # A KV-moving connector finishes the skipped forward's loads on the current stream.
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock)
 
     PyExecutor._revert_unexecuted_alloc(stub, scheduled_batch)
 
