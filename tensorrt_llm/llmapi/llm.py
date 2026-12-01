@@ -33,6 +33,7 @@ from transformers import PreTrainedTokenizerBase
 from tensorrt_llm._utils import mpi_disabled
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.llmapi import tracing
@@ -352,9 +353,11 @@ TORCH_LLM_DOCSTRING = TORCH_LLMARGS_EXPLICIT_DOCSTRING + """
 
 @dataclass
 class PreprocessedInputs:
-    """Light structure for holding preprocessed inputs.
+    """Media that still need encoding must come from `LLM.preprocess()`.
 
-    Can be passed to `generate_async` to skip preprocessing.
+    Each result holds token IDs and optional multimodal parameters. Submit it
+    once, directly or after serialization and restoration while the producing
+    process is alive. You can build token-only inputs by hand.
     """
 
     prompt_token_ids: List[int]
@@ -712,6 +715,23 @@ class BaseLLM:
         raise ValueError(
             "decoder_start_token_id is required for encoder-decoder models.")
 
+    @staticmethod
+    def _validate_prepared_media(params: MultimodalParams) -> None:
+        data = params.multimodal_data or {}
+        if data.get("multimodal_embedding") is not None or not any(
+                data.get(key) is not None
+                for key in (*MEDIA_MODALITIES, "input_image_embeds",
+                            "input_audio_embeds")):
+            return
+        metadata = params.item_metadata
+        if metadata is None and params.multimodal_input is None:
+            return
+        if metadata is None or not metadata.item_refs:
+            raise ValueError(
+                "Prepared media inputs require nonempty item_metadata.item_refs. "
+                "Pass the result of LLM.preprocess().")
+        metadata.validate()
+
     def generate(
         self,
         inputs: Union[PromptInputs, Sequence[PromptInputs]],
@@ -889,6 +909,8 @@ class BaseLLM:
             prompt_token_ids = inputs.prompt_token_ids
             prompt = None
             multimodal_params = inputs.multimodal_params
+            if multimodal_params is not None:
+                self._validate_prepared_media(multimodal_params)
             preprocessed_encoder_input_token_ids = inputs.encoder_input_token_ids
             if preprocessed_encoder_input_token_ids is not None:
                 preprocessed_encoder_input_token_ids = self._normalize_token_ids(
@@ -1666,7 +1688,9 @@ class BaseLLM:
                        None)
         reason = spec_sampler_base.one_model_sampling_rejection_reason(
             sampling_params,
-            fused_sampling=bool(mode is not None and mode.is_fused))
+            fused_sampling=bool(mode is not None and mode.is_fused),
+            logit_edits_unsupported=spec_sampler_base.
+            logit_edits_unsupported_reason(self.args.speculative_config))
         if reason is not None:
             raise RequestError(reason)
 
@@ -1777,7 +1801,7 @@ class BaseLLM:
             output_dir (str, optional): Directory where chrome traces are
                 written. If ``None``, falls back to the
                 ``TLLM_TORCH_PROFILER_DIR`` environment variable and finally
-                to ``/tmp``. Defaults to None.
+                to a temporary directory. Defaults to None.
             num_steps (int, optional): Number of engine iterations to
                 capture. When set, the engine stops the window automatically
                 and ``stop_profile`` does not need to be called. When
@@ -2044,6 +2068,41 @@ class _TorchLLM(BaseLLM):
                 normalized.append(memory_type)
                 seen.add(memory_type)
         return normalized
+
+    @set_api_status("prototype")
+    def get_memory_report(self) -> list[str]:
+        """Explain where the GPU workers' memory is going, as readable reports.
+
+        Each report splits one worker process's GPU memory by purpose (KV
+        cache, weights, runtime buffers, CUDA graphs, communication buffers,
+        library overhead) so that the parts add up to what the process holds.
+        In the monitor's full mode (``memory_monitor_config.mode='full'`` or
+        ``TLLM_MEM_MONITOR=1``), reports also break down startup step by step
+        and compare against the state after warmup.
+
+        Every rank reports with the Ray executor. With the default MPI
+        executor, every rank reports in full mode; otherwise rank 0 reports
+        and every other rank is listed as not gathered.
+
+        Returns:
+            list[str]: One entry per rank, rank 0 first: its report, or one
+            line saying why there is none (not gathered, not answered in
+            time, or the report could not be built). With
+            ``encode_only=True`` the encoder runs in this process, and the one
+            entry is this process's report.
+        """
+        if self._encode_only:
+            from tensorrt_llm._torch.memory.monitor.triggers import report_now
+
+            report = report_now(tag="on_demand", force=True, save=False)
+            return [
+                report or
+                "rank 0: the report could not be built; see this process's log"
+            ]
+        replies = self._collective_rpc("get_memory_report")
+        return [
+            report for reply in replies if reply for report in reply if report
+        ]
 
     @set_api_status("prototype")
     def get_memory_status(self) -> RuntimeMemoryStatus:

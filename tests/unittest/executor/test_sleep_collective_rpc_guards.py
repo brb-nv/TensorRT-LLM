@@ -682,10 +682,14 @@ class TestMnnvlSleepWakeupCoordination:
             ("local_mnnvl", action)
         )
 
+        def _record_release(*tags: str) -> int:
+            events.append(("local_vmm", "sleep"))
+            return 0
+
         with (
             patch(
                 "tensorrt_llm._torch.virtual_memory.release_with_tag",
-                side_effect=lambda *tags: events.append(("local_vmm", "sleep")),
+                side_effect=_record_release,
             ),
             patch("tensorrt_llm._torch.virtual_memory.materialize_with_tag"),
             patch("torch.cuda.synchronize"),
@@ -1291,7 +1295,7 @@ class TestListenerUncaughtExceptionSendsErrorAck:
             def send(self, payload, dest, tag):
                 sent_acks.append(payload)
 
-        # Minimal PyExecutor shell — only the fields the listener loop touches.
+        # Populate the fields used by the listener loop.
         from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
         executor = object.__new__(PyExecutor)
@@ -1452,7 +1456,7 @@ class TestListenerAbortAndShutdown:
         assert sent_acks[0]["error"] is None
         assert "rank 0 send failed" in sent_acks[0]["reason"]
 
-    def test_abort_before_control_barrier_unblocks_later_control_request(self):
+    def test_abort_before_control_barrier_unblocks_later_control_request(self) -> None:
         """An early ABORT is recorded and later consumed by matching control."""
         import threading
         from unittest.mock import patch
@@ -1485,6 +1489,7 @@ class TestListenerAbortAndShutdown:
                 sent_acks.append(payload)
 
         executor = object.__new__(PyExecutor)
+        executor.kv_connector_manager = None
         executor._sleep_wakeup_comm = FakeComm()
         executor.device_id = 0
         executor.dist = SimpleNamespace(rank=1, pp_size=1)
