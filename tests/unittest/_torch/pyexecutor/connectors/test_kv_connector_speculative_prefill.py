@@ -115,6 +115,7 @@ def test_admission_refuses_only_non_context_requests(
         attention_dp=True, capacity_only=capacity_only, speculative_prefill_only=prefill_only
     )
     executor = object.__new__(PyExecutor)
+    executor.model_engine = None
     executor.kv_connector_manager = manager
     request = _request(7, context_only=context_only, generation_only=not context_only)
 
