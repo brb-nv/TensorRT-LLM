@@ -2414,6 +2414,8 @@ class KVCacheManagerV2(BaseResourceManager):
     _completion_waiter_seq: int | None = None
     # Ledger blocks kept free for the attention DP pad dummy; 0 without attention DP.
     _completion_adp_dummy_blocks: int = 0
+    # Slots per GPU pool the ledger keeps free so a resume stays under max_util_for_resume.
+    _completion_resume_slots: dict[int, int] | None = None
     _disable_overlap_scheduler: bool = False
     max_total_draft_tokens: int = 0
     # True on hybrid Mamba/GDN managers; __init__ then coerces a positive
@@ -3767,9 +3769,18 @@ class KVCacheManagerV2(BaseResourceManager):
         if self._reserves_completion:
             # Permanent diagnostic allocations are not part of idle capacity.
             stats = self._get_storage_statistics(GPU_LEVEL)
+            # A resume is refused above this utilization, so the ledger never
+            # admits work into the slots past it.
+            resume_util = float(np.float32(kv_cache_config.max_util_for_resume))
+            self._completion_resume_slots = {
+                pool_id: int(stats[pool_id].total)
+                - math.floor(resume_util * int(stats[pool_id].total))
+                for pool_id in self._completion_pool_counts
+            }
             self._completion_capacity = min(
                 (
-                    int(stats[pool_id].available) // count
+                    max(0, int(stats[pool_id].available) - self._completion_resume_slots[pool_id])
+                    // count
                     for pool_id, count in self._completion_pool_counts.items()
                 ),
                 default=0,
@@ -8012,9 +8023,10 @@ class KVCacheManagerV2(BaseResourceManager):
         """Describe the ledger for an allocation that failed inside its bound."""
         kv_cache = self.kv_cache_map.get(req.py_request_id)
         stats = self._get_storage_statistics(GPU_LEVEL)
+        resume_slots = self._completion_resume_slots or {}
         free = min(
             (
-                int(stats[pool_id].available) // count
+                max(0, int(stats[pool_id].available) - resume_slots.get(pool_id, 0)) // count
                 for pool_id, count in self._completion_pool_counts.items()
             ),
             default=0,
@@ -8040,19 +8052,21 @@ class KVCacheManagerV2(BaseResourceManager):
         return needed
 
     def _completion_blocks_fit(self, blocks: int) -> bool:
-        """Whether every GPU pool can still allocate `blocks` ledger blocks."""
+        """Whether every GPU pool can still allocate `blocks` ledger blocks below the resume watermark."""
         stats = self._get_storage_statistics(GPU_LEVEL)
+        resume_slots = self._completion_resume_slots or {}
         return all(
-            blocks * count <= stats[pool_id].available
+            blocks * count + resume_slots.get(pool_id, 0) <= stats[pool_id].available
             for pool_id, count in self._completion_pool_counts.items()
         )
 
     def _reserve_padding_forward(self, req: LlmRequest, kv_cache: _KVCache, is_gen: bool) -> bool:
         """Bound a padding cache's forward so it leaves admitted bounds whole.
 
-        Its pages must fit beside the unallocated part of every bound, plus the
-        generation step the scheduler adds to a generation padding request while
-        any bound is admitted.
+        Its pages must fit beside the unallocated part of every bound and the
+        room kept for the attention DP pad dummy, plus the generation step the
+        scheduler adds to a generation padding request while any bound is
+        admitted.
 
         Returns:
             False when it does not fit; the caller releases the padding cache.
@@ -8062,7 +8076,9 @@ class KVCacheManagerV2(BaseResourceManager):
             step_capacity = kv_cache.capacity + 1 + self._generation_draft_slots(req)
             limit = max(limit, ceil_div(step_capacity, self._ledger_tokens_per_block))
         self._completion_dummy_limits[req.py_request_id] = limit
-        return self._completion_blocks_fit(self._unallocated_completion_blocks())
+        return self._completion_blocks_fit(
+            self._unallocated_completion_blocks() + self._adp_dummy_room()
+        )
 
     def prepare_disagg_gen_init(self, req: LlmRequest) -> bool:
         """Prepare KV cache for a disagg generation init request.

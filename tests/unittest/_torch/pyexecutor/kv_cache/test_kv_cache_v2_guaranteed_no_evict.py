@@ -769,3 +769,63 @@ def test_padding_request_cannot_take_an_admitted_requests_growth() -> None:
         assert not manager._completion_limits
     finally:
         manager.shutdown()
+
+
+@pytest.mark.parametrize("leftover, admitted", [(0, False), (1, True)])
+def test_graph_padding_leaves_the_attention_dp_dummy_its_room(leftover: int, admitted: bool) -> None:
+    """Graph padding fits only beside the room kept for the attention DP pad dummy."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    manager = _real_manager()
+    try:
+        tokens_per_block = manager.tokens_per_block
+        manager._completion_adp_dummy_blocks = 1
+        idle = manager.completion_capacity()
+        # Leave `leftover` blocks beside the bound and the dummy's room.
+        output = (
+            (idle - leftover) * tokens_per_block
+            - manager._generation_kv_capacity_headroom
+            - tokens_per_block
+        )
+        first = _request(1, tokens_per_block, output, LlmRequestState.CONTEXT_INIT)
+        assert manager.prepare_context(first)
+        assert manager.reserve_context_completion(first)
+
+        padding = manager.add_dummy_requests([99], token_nums=[tokens_per_block - 2], is_gen=True)
+        assert (padding is not None) is admitted
+        if not admitted:
+            assert 99 not in manager.kv_cache_map
+            assert 99 not in manager._completion_dummy_limits
+            assert manager.completion_capacity() == idle
+        for request in (*(padding or ()), first):
+            manager.free_resources(request)
+    finally:
+        manager.shutdown()
+
+
+def test_admitted_work_leaves_padding_under_the_resume_watermark() -> None:
+    """A padding cache the ledger admits is not refused by max_util_for_resume."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    manager = _real_manager(
+        KvCacheConfig(**{**_SMALL_POOL, "max_util_for_resume": 0.5}), is_disagg=True
+    )
+    try:
+        tokens_per_block = manager.tokens_per_block
+        idle = manager.completion_capacity()
+        assert idle <= manager.get_kv_cache_stats().max_num_blocks // 2
+        # A bound one block short of the idle capacity: prompt, output and lead.
+        output = (idle - 1) * tokens_per_block - tokens_per_block - 1
+        first = _request(1, tokens_per_block, output, LlmRequestState.DISAGG_GENERATION_INIT)
+        assert manager.prepare_disagg_gen_init(first)
+        assert manager._completion_limits == {1: idle - 1}
+        first.state = LlmRequestState.GENERATION_IN_PROGRESS
+        for _ in range(output):
+            assert manager.try_allocate_generation(first)
+
+        padding = manager.add_dummy_requests([99], token_nums=[1], is_gen=True)
+        assert padding is not None
+        for request in (*padding, first):
+            manager.free_resources(request)
+    finally:
+        manager.shutdown()

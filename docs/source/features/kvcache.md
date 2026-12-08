@@ -163,7 +163,9 @@ suspended or preempted for pages. A request that does not fit waits. Requests
 that arrived after it wait behind it even when they would fit, so that smaller
 requests cannot starve it, whatever the `context_scheduling_policy`; requests
 that arrived before it are not held back. A request that can never fit is
-rejected. Cache tiers below GPU still take reusable pages of finished requests.
+rejected. Admission leaves the GPU headroom above
+`kv_cache_config.max_util_for_resume` free. Cache tiers below GPU still take
+reusable pages of finished requests.
 
 The V2 scheduler logs a warning and runs `MAX_UTILIZATION` instead when the
 deployment has any of the following:
