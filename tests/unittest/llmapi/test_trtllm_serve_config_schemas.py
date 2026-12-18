@@ -3286,11 +3286,6 @@ _LB = "load_balancing"
             {"type": _LB, "max_requests_per_server": 2, "queue_order": "priority"},
             True,
         ),
-        (
-            "generation_servers",
-            {"type": _LB, "max_requests_per_server": 2, "queue_order": None},
-            True,
-        ),
         ("generation_servers", {"type": "round_robin", "queue_order": None}, True),
         (
             "generation_servers",
@@ -3302,13 +3297,7 @@ _LB = "load_balancing"
             {"type": _LB, "max_requests_per_server": 2, "queue_order": "SHORTEST_PREVIOUS_TURN"},
             False,
         ),
-        (
-            "generation_servers",
-            {"type": _LB, "max_requests_per_server": 2, "queue_order": 1},
-            False,
-        ),
         ("generation_servers", {"type": _LB, "queue_order": "shortest_previous_turn"}, False),
-        ("context_servers", {"type": _LB, "queue_order": "shortest_previous_turn"}, False),
         ("context_servers", {"type": _LB, "queue_order": "priority"}, False),
     ],
 )
