@@ -1747,6 +1747,7 @@ def test_load_balancer_schema_defaults_match_runtime(
                     "router": {
                         "type": "load_balancing",
                         "max_requests_per_server": 1,
+                        "max_queue_wait_s": 30,
                         "queue_order": "shortest_previous_turn",
                     }
                 },
@@ -3298,6 +3299,11 @@ _LB = "load_balancing"
             False,
         ),
         ("generation_servers", {"type": _LB, "queue_order": "shortest_previous_turn"}, False),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": "shortest_previous_turn"},
+            False,
+        ),
         ("context_servers", {"type": _LB, "queue_order": "priority"}, False),
     ],
 )

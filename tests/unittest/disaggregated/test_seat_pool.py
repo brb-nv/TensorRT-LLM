@@ -32,6 +32,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     ServerRole,
     extract_disagg_cfg,
 )
+from tensorrt_llm.serve import router as router_module
 from tensorrt_llm.serve import seat_pool
 from tensorrt_llm.serve.coordinator_auth import CoordinatorRequestSigner
 from tensorrt_llm.serve.coordinator_server import CoordinatorServer
@@ -233,7 +234,7 @@ def _seat_turn(pool: SeatPool, clock: _Clock, rid: int, conv: str, seconds: floa
 def test_pool_shortest_previous_turn_order():
     """Shortest previous seat time first; a request without one is not passed by later ones."""
     clock = _Clock()
-    pool = SeatPool(1, clock=clock, order="shortest_previous_turn")
+    pool = SeatPool(1, max_wait_s=600.0, clock=clock, order="shortest_previous_turn")
     for rid, (conv, seconds) in enumerate([("a", 9.0), ("b", 1.0), ("c", 4.0)]):
         _seat_turn(pool, clock, 100 + rid, conv, seconds)
     pool.add(1, 0.9, None, None, conversation_id="a")  # Priority is not used.
@@ -278,7 +279,7 @@ def test_pool_shortest_previous_turn_ages_and_sizes_on_success_only():
 def test_pool_shortest_previous_turn_forgets_the_least_recently_sized(monkeypatch):
     monkeypatch.setattr(seat_pool, "MAX_SIZED_CONVERSATIONS", 2)
     clock = _Clock()
-    pool = SeatPool(1, clock=clock, order="shortest_previous_turn")
+    pool = SeatPool(1, max_wait_s=600.0, clock=clock, order="shortest_previous_turn")
     for rid, (conv, seconds) in enumerate([("a", 1.0), ("b", 2.0), ("a", 3.0), ("c", 4.0)]):
         _seat_turn(pool, clock, 100 + rid, conv, seconds)
     assert pool._sizes == {"a": 3.0, "c": 4.0}
@@ -287,7 +288,7 @@ def test_pool_shortest_previous_turn_forgets_the_least_recently_sized(monkeypatc
 
 def test_pool_shortest_previous_turn_respects_excluded_servers():
     clock = _Clock()
-    pool = SeatPool(1, clock=clock, order="shortest_previous_turn")
+    pool = SeatPool(1, max_wait_s=600.0, clock=clock, order="shortest_previous_turn")
     _seat_turn(pool, clock, 100, "a", 1.0)
     _seat_turn(pool, clock, 101, "b", 5.0)
     pool.add(1, None, "s0", None, conversation_id="a")
@@ -349,7 +350,7 @@ def test_create_router():
 
 
 def test_routing_key_carries_the_conversation_id_with_shortest_previous_turn():
-    router = _router(order="shortest_previous_turn")
+    router = _router(cap=600.0, order="shortest_previous_turn")
     request = CompletionRequest(
         model="m", prompt="x", conversation_params=ConversationParams(conversation_id="c1")
     )
@@ -370,7 +371,7 @@ def test_routing_key_carries_the_conversation_id_with_shortest_previous_turn():
 async def test_freed_seat_goes_to_the_shortest_previous_turn():
     """By request id (the coordinator): the sizes come from each conversation's previous seat time."""
     clock = _Clock()
-    router = _router(servers=("s0",), seats=1, order="shortest_previous_turn")
+    router = _router(servers=("s0",), seats=1, cap=600.0, order="shortest_previous_turn")
     router._pool._clock = clock
     for rid, conv, seconds in [(10, "long", 8.0), (11, "short", 2.0)]:
         await router.get_next_server_by_key({"conversation_id": conv}, req_id=rid)
@@ -399,7 +400,7 @@ async def test_freed_seat_goes_to_the_shortest_previous_turn():
 async def test_freed_seat_goes_to_the_shortest_previous_turn_by_request():
     """By request object: a failed finish frees the seat and keeps the conversation's size."""
     clock = _Clock()
-    router = _router(servers=("s0",), seats=1, order="shortest_previous_turn")
+    router = _router(servers=("s0",), seats=1, cap=600.0, order="shortest_previous_turn")
     router._pool._clock = clock
 
     def request(conv):
@@ -444,6 +445,27 @@ def test_routing_key_carries_priority():
         ),
     )
     assert router.routing_key(after_ctx)["orig_elapsed_s"] == 2.5
+
+
+def test_shortest_previous_turn_needs_a_wait_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ValueError, match="needs max_queue_wait_s"):
+        SeatPool(1, order="shortest_previous_turn")
+    router = {"type": "load_balancing", "max_requests_per_server": 1}
+    with pytest.raises(ValueError, match="needs max_queue_wait_s"):
+        extract_disagg_cfg(
+            generation_servers={"router": dict(router, queue_order="shortest_previous_turn")}
+        )
+    warnings = []
+    monkeypatch.setattr(router_module.logger, "warning", warnings.append)
+
+    def near_timeout_warnings() -> int:
+        return sum("shortest_previous_turn" in w for w in warnings)
+
+    _router(cap=57.0, kv_ms=60000, order="shortest_previous_turn")
+    assert near_timeout_warnings() == 1
+    _router(cap=30.0, kv_ms=60000, order="shortest_previous_turn")
+    _router(cap=57.0, kv_ms=60000)
+    assert near_timeout_warnings() == 1
 
 
 def test_extract_disagg_cfg_gives_the_pooled_router_the_ctx_kv_timeout():
@@ -550,7 +572,7 @@ async def test_cancellation_releases_queue_place_and_seat():
 async def test_cancelled_placement_keeps_the_conversation_size():
     """A placement whose only caller was cancelled frees its seat without resizing."""
     clock = _Clock()
-    router = _router(servers=("s0",), seats=1, order="shortest_previous_turn")
+    router = _router(servers=("s0",), seats=1, cap=600.0, order="shortest_previous_turn")
     router._pool._clock = clock
     await router.get_next_server_by_key({"conversation_id": "c"}, req_id=1)
     clock.now += 2.0

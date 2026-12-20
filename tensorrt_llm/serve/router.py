@@ -49,7 +49,7 @@ from tensorrt_llm.serve.router_utils import (  # noqa: F401
     KV_CACHE_HASH_ALGO_V2_SHA256_64, KV_CACHE_HASH_ALGOS, BlockHash,
     BlockHashMixin, OpenAIRequest, block_key_hasher, get_request_num_tokens,
     hash_v1_block_key, responses_request_text, truncate_sha256_hash_to_int64)
-from tensorrt_llm.serve.seat_pool import (ORDER_PRIORITY,
+from tensorrt_llm.serve.seat_pool import (KV_DEADLINE_MARGIN, ORDER_PRIORITY,
                                           ORDER_SHORTEST_PREVIOUS_TURN,
                                           NoGenerationSeatError, SeatPool,
                                           Waiter, priority_or_default)
@@ -1179,13 +1179,23 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
     def _warn_if_cap_exceeds_kv_timeout(
             self, kv_transfer_timeout_ms: Optional[float]) -> None:
         max_queue_wait_s = self._pool.max_wait_s
-        if (max_queue_wait_s is not None and kv_transfer_timeout_ms is not None
-                and max_queue_wait_s * 1000.0 > kv_transfer_timeout_ms):
+        if max_queue_wait_s is None or kv_transfer_timeout_ms is None:
+            return
+        if max_queue_wait_s * 1000.0 > kv_transfer_timeout_ms:
             logger.warning(
                 f"max_queue_wait_s ({max_queue_wait_s} s) exceeds the context "
                 f"servers' kv_transfer_timeout_ms ({kv_transfer_timeout_ms} "
                 f"ms): a request fails at that timeout before the cap can "
                 f"move it ahead")
+        elif self._by_previous_turn and max_queue_wait_s * 1000.0 >= (
+                1.0 - KV_DEADLINE_MARGIN) * kv_transfer_timeout_ms:
+            logger.warning(
+                f"max_queue_wait_s ({max_queue_wait_s} s) is at least "
+                f"{1.0 - KV_DEADLINE_MARGIN:.0%} of the context servers' "
+                f"kv_transfer_timeout_ms ({kv_transfer_timeout_ms} ms): with "
+                f"queue_order shortest_previous_turn, a conversation whose "
+                f"previous turn was long can fail at that timeout; keep the "
+                f"cap well below it, for example half of it")
 
     def set_context_router(self, context_router: Router) -> None:
         """Bound the seat wait by the KV transfer timeout the context servers report."""

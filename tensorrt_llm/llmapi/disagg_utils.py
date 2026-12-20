@@ -498,6 +498,12 @@ def extract_disagg_cfg(
                 gen_router_config.args.get("max_requests_per_server") is None):
             raise ValueError(f"generation_servers.router.{pooled_key} needs "
                              "max_requests_per_server")
+    if (gen_router_config.args.get("queue_order") == "shortest_previous_turn"
+            and gen_router_config.args.get("max_queue_wait_s") is None):
+        raise ValueError(
+            "generation_servers.router.queue_order shortest_previous_turn needs "
+            "max_queue_wait_s, which bounds the wait of a conversation whose "
+            "previous turn was long")
     if (output_length_prediction is not None
             and gen_router_config.args.get("queue_order")
             == "shortest_previous_turn"):

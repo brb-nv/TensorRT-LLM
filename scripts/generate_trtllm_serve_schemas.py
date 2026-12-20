@@ -816,7 +816,8 @@ def _serve_schema() -> dict:
 def _router_schema(router_type: dict) -> dict:
     """Validate pooled dispatch and conversation options in a disaggregated server's router.
 
-    Mirrors extract_disagg_cfg() (max_queue_wait_s and queue_order need max_requests_per_server),
+    Mirrors extract_disagg_cfg() (max_queue_wait_s and queue_order need max_requests_per_server, and
+    queue_order shortest_previous_turn needs max_queue_wait_s),
     create_router() (pooling needs the load_balancing type, matched case-insensitively),
     PooledLoadBalancingRouter (no use_tokens) and SeatPool (seats an integer >= 1, wait > 0, one of its
     queue orders). A null value is unset, as at runtime.
@@ -860,7 +861,7 @@ def _router_schema(router_type: dict) -> dict:
                 "description": "Pooled generation dispatch: the order waiting requests get a seat in. "
                 "'priority' (the default): highest request priority first. 'shortest_previous_turn': "
                 "shortest seat time of the conversation's previous request first, a request without "
-                "one at its arrival position (needs max_requests_per_server).",
+                "one at its arrival position (needs max_requests_per_server and max_queue_wait_s).",
             },
         },
         "additionalProperties": True,
@@ -881,6 +882,10 @@ def _router_schema(router_type: dict) -> dict:
             {
                 "if": _is_set_to("queue_order", {"type": "string"}),
                 "then": _is_set_to("max_requests_per_server", {"type": "integer"}),
+            },
+            {
+                "if": _is_set_to("queue_order", {"const": "shortest_previous_turn"}),
+                "then": _is_set_to("max_queue_wait_s", {"type": "number"}),
             },
             {
                 "if": _is_set_to("max_requests_per_server", {"type": "integer"}),

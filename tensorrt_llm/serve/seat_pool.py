@@ -196,6 +196,11 @@ class SeatPool:
             raise ValueError(f"max_queue_wait_s={max_wait_s!r} must be a positive number or None")
         if order not in QUEUE_ORDERS:
             raise ValueError(f"queue_order={order!r} must be one of {', '.join(QUEUE_ORDERS)}")
+        if order == ORDER_SHORTEST_PREVIOUS_TURN and max_wait_s is None:
+            raise ValueError(
+                f"queue_order={order} needs max_queue_wait_s, which bounds the wait of a "
+                "conversation whose previous turn was long"
+            )
         self.seats = seats
         self.order = order
         self._by_size = order == ORDER_SHORTEST_PREVIOUS_TURN
