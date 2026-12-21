@@ -92,25 +92,8 @@ MSGPACK_HEADERS = {"Content-Type": "application/json", "X-TRTLLM-Msgpack": "1"}
 _SSE_DONE_EVENT = b"data: [DONE]\n\n"
 
 
-class _SseDoneDetector:
-    """Finds the ``data: [DONE]`` event in an SSE byte stream, however it is split into chunks.
-
-    It keeps only the last few bytes of the stream between chunks.
-    """
-
-    # [DONE] counts as a whole event at the start of a line; the stream start is a line start.
-    _EVENT = b"\n" + _SSE_DONE_EVENT
-    _KEEP = len(_EVENT) - 1
-    __slots__ = ("_tail",)
-
-    def __init__(self) -> None:
-        self._tail = b"\n"
-
-    def feed(self, chunk: bytes) -> bool:
-        """Whether the stream so far, ending with ``chunk``, holds a complete [DONE] event."""
-        head = self._tail + chunk[: self._KEEP]
-        self._tail = head[-self._KEEP :] if len(chunk) < self._KEEP else chunk[-self._KEEP :]
-        return self._EVENT in head or self._EVENT in chunk
+# A stream whose last bytes are these has ended with a whole [DONE] event: one that starts a line.
+_SSE_DONE_TAIL = b"\n" + _SSE_DONE_EVENT
 
 
 # A Responses stream opens with these events before the model emits anything.
@@ -820,7 +803,10 @@ class OpenAIHttpClient(OpenAIClient):
     ) -> AsyncGenerator[Any, None]:
         success = False
         renew_task: Optional[asyncio.Task[None]] = None
-        done = _SseDoneDetector()
+        # The last bytes of the stream, at least len(_SSE_DONE_TAIL) of them once that many
+        # arrived; the stream start counts as a line start.
+        tail = b"\n"
+        tail_len = len(_SSE_DONE_TAIL)
         try:
             renew_task = self._take_or_start_reservation_renewal(
                 request, req_id, started_at=placement_started_at
@@ -831,12 +817,14 @@ class OpenAIHttpClient(OpenAIClient):
                 self._post_with_retry(server, url, request, hooks, req_id, fallback_url)
             ) as response_generator:
                 async for chunk in response_generator:
-                    # A consumer may close the stream as soon as it reads [DONE].
-                    if not success and isinstance(chunk, bytes) and done.feed(chunk):
-                        success = True
+                    tail = chunk if len(chunk) >= tail_len else (tail + chunk)[-tail_len:]
                     yield chunk
             success = True
         finally:
+            # A consumer may close the stream as soon as it reads [DONE], the last event a
+            # worker sends.
+            if not success and tail.endswith(_SSE_DONE_TAIL):
+                success = True
             try:
                 await self._stop_reservation_renewal(renew_task)
             finally:
