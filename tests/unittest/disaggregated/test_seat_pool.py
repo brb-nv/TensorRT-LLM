@@ -16,6 +16,7 @@
 
 import asyncio
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import AsyncMock, Mock
 
 import msgpack
@@ -195,19 +196,31 @@ def test_pool_pick_does_not_scan_every_waiter(monkeypatch):
 
 
 @pytest.mark.parametrize("cap", [None, 600.0])
-def test_pool_heaps_stay_bounded_under_a_queue_that_never_drains(cap):
-    """Granted waiters leave both heaps, with or without a wait cap: no growth per placement."""
-    pool = SeatPool(1, max_wait_s=cap, clock=_Clock())
+@pytest.mark.parametrize("order", seat_pool.QUEUE_ORDERS)
+def test_pool_heaps_stay_bounded_under_a_queue_that_never_drains(
+    cap: Optional[float], order: str
+) -> None:
+    """Granted waiters leave every heap, with or without a wait cap: no growth per placement."""
+    if order == seat_pool.ORDER_SHORTEST_PREVIOUS_TURN and cap is None:
+        cap = 1e9  # This order needs a cap; one that never ages anyone.
+    clock = _Clock()
+    pool = SeatPool(1, max_wait_s=cap, clock=clock, order=order)
+    _seat_turn(pool, clock, -1, "a", 1.0)
     live = 9
+
+    def add(rid: int) -> None:
+        # Alternate sized (conversation "a") and unsized waiters.
+        pool.add(rid, 0.5, None, None, conversation_id="a" if rid % 2 else None)
+
     for rid in range(live):
-        pool.add(rid, 0.5, None, None)
+        add(rid)
     for rid in range(live, live + 20000):
-        pool.add(rid, 0.5, None, None)
+        add(rid)
         waiter, _ = pool.pick(["s"])
         pool.record_grant(waiter)
         bucket = pool._buckets[None]
         assert len(bucket.by_arrival) <= 2 * bucket.live + 64
-        assert len(bucket.by_priority) <= 2 * bucket.live + 64
+        assert len(bucket.by_priority) + len(bucket.unsized) <= 2 * bucket.live + 64
     assert len(pool) == live
 
 
@@ -272,7 +285,22 @@ def test_pool_shortest_previous_turn_ages_and_sizes_on_success_only():
     waiter, _ = pool.pick(["s"])
     pool.record_grant(waiter)
     assert waiter.rid == 1 and pool.aged == 1
+    clock.now += 2.0
     pool.release(1, success=True)
+    # Measured from the placement, not from the queue entry 32 s ago.
+    assert pool._sizes["long"] == 2.0
+    assert pool.pick(["s"])[0].rid == 2
+
+
+def test_pool_shortest_previous_turn_counts_arrival_from_the_orchestrator() -> None:
+    """A sized request that arrived earlier at the orchestrator passes a later unsized one."""
+    clock = _Clock()
+    pool = SeatPool(1, max_wait_s=600.0, clock=clock, order="shortest_previous_turn")
+    _seat_turn(pool, clock, 100, "a", 1.0)
+    clock.now = 10.0
+    pool.add(1, None, None, None)  # Unsized, arrives at 10 s.
+    clock.now = 12.0
+    pool.add(2, None, None, None, orig_elapsed_s=5.0, conversation_id="a")  # Arrived at 7 s.
     assert pool.pick(["s"])[0].rid == 2
 
 
@@ -291,8 +319,9 @@ def test_pool_shortest_previous_turn_respects_excluded_servers():
     pool = SeatPool(1, max_wait_s=600.0, clock=clock, order="shortest_previous_turn")
     _seat_turn(pool, clock, 100, "a", 1.0)
     _seat_turn(pool, clock, 101, "b", 5.0)
-    pool.add(1, None, "s0", None, conversation_id="a")
+    # The longer waiter arrives first, so only the size puts request 1 ahead of it.
     pool.add(2, None, None, None, conversation_id="b")
+    pool.add(1, None, "s0", None, conversation_id="a")
     assert pool.pick(["s0"])[0].rid == 2
     waiter, servers = pool.pick(["s0", "s1"])
     assert waiter.rid == 1 and servers == ["s1"]
