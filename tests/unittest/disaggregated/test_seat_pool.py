@@ -292,6 +292,45 @@ def test_pool_shortest_previous_turn_ages_and_sizes_on_success_only() -> None:
     assert pool.pick(["s"])[0].rid == 2
 
 
+@pytest.mark.parametrize("cap, admitted_at", [(30.0, 30.0), (57.0, None), (60.0, None)])
+def test_pool_shortest_previous_turn_admits_a_long_waiter_under_sustained_short_turns(
+    cap: float, admitted_at: Optional[float]
+) -> None:
+    """One seat, a short turn arriving every second: the long waiter goes once it has waited cap.
+
+    Each short turn holds the seat for 2 s. With a cap at or near the 60 s KV transfer timeout the
+    long waiter reaches its deadline (57 s) before a seat frees after the cap.
+    """
+    clock = _Clock()
+    pool = SeatPool(
+        1, max_wait_s=cap, kv_transfer_timeout_s=60.0, clock=clock, order="shortest_previous_turn"
+    )
+    _seat_turn(pool, clock, 100, "long", 10.0)
+    _seat_turn(pool, clock, 101, "short", 1.0)
+    clock.now = 0.0
+    pool.add(1, None, None, None, conversation_id="long")
+    rid = 1000
+    seat_frees_at = 0.0
+    admitted = expired = None
+    while admitted is None and expired is None and clock.now < 120.0:
+        if 1 in [w.rid for w in pool.expire()]:
+            expired = clock.now
+            break
+        pool.add(rid, None, None, None, conversation_id="short")
+        rid += 1
+        if clock.now >= seat_frees_at:
+            waiter, _ = pool.pick(["s"])
+            pool.record_grant(waiter)
+            if waiter.rid == 1:
+                admitted = clock.now
+            seat_frees_at = clock.now + 2.0
+        clock.now += 1.0
+    if admitted_at is None:
+        assert admitted is None and expired == 57.0
+    else:
+        assert admitted == admitted_at and expired is None and pool.aged == 1
+
+
 def test_pool_shortest_previous_turn_counts_arrival_from_the_orchestrator() -> None:
     """A sized request that arrived earlier at the orchestrator passes a later unsized one."""
     clock = _Clock()
@@ -498,9 +537,12 @@ def test_shortest_previous_turn_needs_a_wait_cap(monkeypatch: pytest.MonkeyPatch
 
     _router(cap=57.0, kv_ms=60000, order="shortest_previous_turn")
     assert near_timeout_warnings() == 1
+    _router(cap=31.0, kv_ms=60000, order="shortest_previous_turn")
+    assert near_timeout_warnings() == 2
+    # Half of the timeout leaves room for a seat to free after the cap.
     _router(cap=30.0, kv_ms=60000, order="shortest_previous_turn")
     _router(cap=57.0, kv_ms=60000)
-    assert near_timeout_warnings() == 1
+    assert near_timeout_warnings() == 2
 
 
 def test_extract_disagg_cfg_gives_the_pooled_router_the_ctx_kv_timeout():

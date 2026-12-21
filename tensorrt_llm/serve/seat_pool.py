@@ -57,6 +57,9 @@ from tensorrt_llm.logger import logger
 STATS_LOG_PERIOD_S = 30.0
 # A waiter fails this fraction of the KV transfer timeout before it (see the module docstring).
 KV_DEADLINE_MARGIN = 0.05
+# With shortest_previous_turn, an aged waiter still waits for a seat to free: the router warns when
+# max_wait_s is more than this fraction of the KV transfer timeout.
+SHORTEST_TURN_CAP_FRACTION = 0.5
 # A heap is rebuilt from its live waiters once its removed entries outnumber them by this much.
 _COMPACT_SLACK = 64
 # Queue orders: by request priority, or by the seat time of the conversation's previous request.

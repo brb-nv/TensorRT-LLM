@@ -49,8 +49,9 @@ from tensorrt_llm.serve.router_utils import (  # noqa: F401
     KV_CACHE_HASH_ALGO_V2_SHA256_64, KV_CACHE_HASH_ALGOS, BlockHash,
     BlockHashMixin, OpenAIRequest, block_key_hasher, get_request_num_tokens,
     hash_v1_block_key, responses_request_text, truncate_sha256_hash_to_int64)
-from tensorrt_llm.serve.seat_pool import (KV_DEADLINE_MARGIN, ORDER_PRIORITY,
+from tensorrt_llm.serve.seat_pool import (ORDER_PRIORITY,
                                           ORDER_SHORTEST_PREVIOUS_TURN,
+                                          SHORTEST_TURN_CAP_FRACTION,
                                           NoGenerationSeatError, SeatPool,
                                           Waiter, priority_or_default)
 
@@ -1187,15 +1188,16 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                 f"servers' kv_transfer_timeout_ms ({kv_transfer_timeout_ms} "
                 f"ms): a request fails at that timeout before the cap can "
                 f"move it ahead")
-        elif self._by_previous_turn and max_queue_wait_s * 1000.0 >= (
-                1.0 - KV_DEADLINE_MARGIN) * kv_transfer_timeout_ms:
+        elif self._by_previous_turn and max_queue_wait_s * 1000.0 > (
+                SHORTEST_TURN_CAP_FRACTION * kv_transfer_timeout_ms):
             logger.warning(
-                f"max_queue_wait_s ({max_queue_wait_s} s) is at least "
-                f"{1.0 - KV_DEADLINE_MARGIN:.0%} of the context servers' "
+                f"max_queue_wait_s ({max_queue_wait_s} s) is more than "
+                f"{SHORTEST_TURN_CAP_FRACTION:.0%} of the context servers' "
                 f"kv_transfer_timeout_ms ({kv_transfer_timeout_ms} ms): with "
                 f"queue_order shortest_previous_turn, a conversation whose "
-                f"previous turn was long can fail at that timeout; keep the "
-                f"cap well below it, for example half of it")
+                f"previous turn was long waits the cap and then for a seat to "
+                f"free, and can fail at that timeout first; keep the cap at "
+                f"or below {SHORTEST_TURN_CAP_FRACTION:.0%} of it")
 
     def set_context_router(self, context_router: Router) -> None:
         """Bound the seat wait by the KV transfer timeout the context servers report."""
