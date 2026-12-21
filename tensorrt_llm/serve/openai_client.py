@@ -91,6 +91,28 @@ _msgpack_encoder = msgspec.msgpack.Encoder()
 MSGPACK_HEADERS = {"Content-Type": "application/json", "X-TRTLLM-Msgpack": "1"}
 _SSE_DONE_EVENT = b"data: [DONE]\n\n"
 
+
+class _SseDoneDetector:
+    """Finds the ``data: [DONE]`` event in an SSE byte stream, however it is split into chunks.
+
+    It keeps only the last few bytes of the stream between chunks.
+    """
+
+    # [DONE] counts as a whole event at the start of a line; the stream start is a line start.
+    _EVENT = b"\n" + _SSE_DONE_EVENT
+    _KEEP = len(_EVENT) - 1
+    __slots__ = ("_tail",)
+
+    def __init__(self) -> None:
+        self._tail = b"\n"
+
+    def feed(self, chunk: bytes) -> bool:
+        """Whether the stream so far, ending with ``chunk``, holds a complete [DONE] event."""
+        head = self._tail + chunk[: self._KEEP]
+        self._tail = head[-self._KEEP :] if len(chunk) < self._KEEP else chunk[-self._KEEP :]
+        return self._EVENT in head or self._EVENT in chunk
+
+
 # A Responses stream opens with these events before the model emits anything.
 _RESPONSES_OPENING_EVENTS = frozenset((b"response.created", b"response.in_progress"))
 
@@ -798,6 +820,7 @@ class OpenAIHttpClient(OpenAIClient):
     ) -> AsyncGenerator[Any, None]:
         success = False
         renew_task: Optional[asyncio.Task[None]] = None
+        done = _SseDoneDetector()
         try:
             renew_task = self._take_or_start_reservation_renewal(
                 request, req_id, started_at=placement_started_at
@@ -808,7 +831,8 @@ class OpenAIHttpClient(OpenAIClient):
                 self._post_with_retry(server, url, request, hooks, req_id, fallback_url)
             ) as response_generator:
                 async for chunk in response_generator:
-                    if chunk == _SSE_DONE_EVENT:
+                    # A consumer may close the stream as soon as it reads [DONE].
+                    if not success and isinstance(chunk, bytes) and done.feed(chunk):
                         success = True
                     yield chunk
             success = True
