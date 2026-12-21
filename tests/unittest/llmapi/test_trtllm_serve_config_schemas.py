@@ -3304,7 +3304,61 @@ _LB = "load_balancing"
             {"type": _LB, "max_requests_per_server": 1, "queue_order": "shortest_previous_turn"},
             False,
         ),
-        ("context_servers", {"type": _LB, "queue_order": "priority"}, False),
+        (
+            "generation_servers",
+            {
+                "type": _LB,
+                "max_requests_per_server": 2,
+                "max_queue_wait_s": 30,
+                "queue_order": "Shortest_Previous_Turn",
+            },
+            True,
+        ),
+        (
+            "generation_servers",
+            {
+                "type": _LB,
+                "max_requests_per_server": 2,
+                "max_queue_wait_s": True,
+                "queue_order": "shortest_previous_turn",
+            },
+            False,
+        ),
+        ("generation_servers", {"type": _LB, "queue_order": "PRIORITY"}, True),
+        ("generation_servers", {"type": "round_robin", "queue_order": "priority"}, True),
+        (
+            "generation_servers",
+            {
+                "type": "round_robin",
+                "max_requests_per_server": 1,
+                "max_queue_wait_s": 30,
+                "queue_order": "shortest_previous_turn",
+            },
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": 5},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": ""},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": ["priority"]},
+            False,
+        ),
+        (
+            "generation_servers",
+            {"type": _LB, "max_requests_per_server": 1, "queue_order": "priority\n"},
+            False,
+        ),
+        ("context_servers", {"type": _LB, "queue_order": "priority"}, True),
+        ("context_servers", {"type": _LB, "queue_order": None}, True),
+        ("context_servers", {"type": _LB, "queue_order": "shortest_previous_turn"}, False),
     ],
 )
 def test_pooled_router_keys_match_runtime(
@@ -3326,6 +3380,32 @@ def test_pooled_router_keys_match_runtime(
             start()
     validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
     assert validator.is_valid({section: {"router": router}}) == valid
+
+
+@pytest.mark.parametrize("prediction", [None, {}])
+def test_shortest_previous_turn_conflicts_with_output_length_prediction(
+    schemas: dict[str, dict], prediction: dict | None
+) -> None:
+    from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
+
+    config = {
+        "output_length_prediction": prediction,
+        "generation_servers": {
+            "router": {
+                "type": _LB,
+                "max_requests_per_server": 1,
+                "max_queue_wait_s": 30,
+                "queue_order": "shortest_previous_turn",
+            }
+        },
+    }
+    validator = Draft202012Validator(schemas[generator.DISAGG_SCHEMA])
+    assert validator.is_valid(config) == (prediction is None)
+    if prediction is None:
+        extract_disagg_cfg(**copy.deepcopy(config))
+    else:
+        with pytest.raises(ValueError, match="ignores the request priority"):
+            extract_disagg_cfg(**copy.deepcopy(config))
 
 
 def test_disagg_node_id_matches_runtime(schemas: dict[str, dict]) -> None:

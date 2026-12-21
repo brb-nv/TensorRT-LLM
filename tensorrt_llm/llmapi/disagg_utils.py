@@ -487,30 +487,8 @@ def extract_disagg_cfg(
     gen_router_config = extract_router_config(generation_servers)
     ctx_router_config.server_role = ServerRole.CONTEXT
     gen_router_config.server_role = ServerRole.GENERATION
-    for pooled_key in ("max_queue_wait_s", "queue_order"):
-        if ctx_router_config.args.get(pooled_key) is not None:
-            raise ValueError(
-                f"context_servers.router.{pooled_key} is a generation router "
-                "option (pooled generation dispatch); remove it, or set it on "
-                "generation_servers.router together with max_requests_per_server"
-            )
-        if (gen_router_config.args.get(pooled_key) is not None and
-                gen_router_config.args.get("max_requests_per_server") is None):
-            raise ValueError(f"generation_servers.router.{pooled_key} needs "
-                             "max_requests_per_server")
-    if (gen_router_config.args.get("queue_order") == "shortest_previous_turn"
-            and gen_router_config.args.get("max_queue_wait_s") is None):
-        raise ValueError(
-            "generation_servers.router.queue_order shortest_previous_turn needs "
-            "max_queue_wait_s, which bounds the wait of a conversation whose "
-            "previous turn was long")
-    if (output_length_prediction is not None
-            and gen_router_config.args.get("queue_order")
-            == "shortest_previous_turn"):
-        raise ValueError(
-            "generation_servers.router.queue_order shortest_previous_turn does "
-            "not use the request priority that output_length_prediction sets; "
-            "use one of them")
+    _check_pooled_router_args(ctx_router_config.args, gen_router_config.args,
+                              output_length_prediction is not None)
     if gen_router_config.args.get("max_requests_per_server") is not None:
         # The pooled generation router fails a request that waits for a seat past
         # the context servers' KV transfer timeout. This is the fallback until the
@@ -689,6 +667,60 @@ def extract_ctx_gen_cfgs(type: Literal['ctx', 'gen'],
 
 _BUILTIN_ROUTER_TYPES = frozenset(
     {"round_robin", "load_balancing", "kv_cache_aware", "conversation"})
+
+
+def _check_pooled_router_args(ctx_args: dict, gen_args: dict,
+                              predicts_output_length: bool) -> None:
+    """Validate the pooled generation dispatch options of both routers.
+
+    Lowercases ``queue_order`` and drops it when it is the default order, which
+    any router accepts.
+    """
+    # Imported here: seat_pool pulls in the executor request types.
+    from tensorrt_llm.serve.seat_pool import (ORDER_PRIORITY,
+                                              ORDER_SHORTEST_PREVIOUS_TURN,
+                                              QUEUE_ORDERS, is_positive_number)
+
+    for role, args in (("context_servers", ctx_args), ("generation_servers",
+                                                       gen_args)):
+        order = args.get("queue_order")
+        if order is None:
+            continue
+        if not isinstance(order, str) or order.lower() not in QUEUE_ORDERS:
+            raise ValueError(f"{role}.router.queue_order={order!r} must be one "
+                             f"of {', '.join(QUEUE_ORDERS)}")
+        if order.lower() == ORDER_PRIORITY:
+            del args["queue_order"]
+        else:
+            args["queue_order"] = order.lower()
+    for pooled_key in ("max_queue_wait_s", "queue_order"):
+        if ctx_args.get(pooled_key) is not None:
+            raise ValueError(
+                f"context_servers.router.{pooled_key} is a generation router "
+                "option (pooled generation dispatch); remove it, or set it on "
+                "generation_servers.router together with max_requests_per_server"
+            )
+        if (gen_args.get(pooled_key) is not None
+                and gen_args.get("max_requests_per_server") is None):
+            raise ValueError(f"generation_servers.router.{pooled_key} needs "
+                             "max_requests_per_server")
+    max_queue_wait_s = gen_args.get("max_queue_wait_s")
+    if max_queue_wait_s is not None and not is_positive_number(
+            max_queue_wait_s):
+        raise ValueError(
+            f"generation_servers.router.max_queue_wait_s={max_queue_wait_s!r} "
+            "must be a positive number")
+    if gen_args.get("queue_order") == ORDER_SHORTEST_PREVIOUS_TURN:
+        if max_queue_wait_s is None:
+            raise ValueError(
+                "generation_servers.router.queue_order shortest_previous_turn "
+                "needs max_queue_wait_s, which bounds the wait of a "
+                "conversation whose previous turn was long")
+        if predicts_output_length:
+            raise ValueError(
+                "generation_servers.router.queue_order: shortest_previous_turn "
+                "ignores the request priority that output_length_prediction "
+                "sets; remove one of them")
 
 
 def extract_router_config(server_cfg: dict) -> RouterConfig:

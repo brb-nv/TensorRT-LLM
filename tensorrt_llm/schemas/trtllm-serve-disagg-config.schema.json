@@ -4300,6 +4300,7 @@
               "if": {
                 "properties": {
                   "queue_order": {
+                    "pattern": "^(?:[sS][hH][oO][rR][tT][eE][sS][tT]_[pP][rR][eE][vV][iI][oO][uU][sS]_[tT][uU][rR][nN])$(?![\\s\\S])",
                     "type": "string"
                   }
                 },
@@ -4308,35 +4309,27 @@
                 ]
               },
               "then": {
-                "properties": {
-                  "max_requests_per_server": {
-                    "type": "integer"
+                "allOf": [
+                  {
+                    "properties": {
+                      "max_requests_per_server": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "max_requests_per_server"
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "max_queue_wait_s": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "max_queue_wait_s"
+                    ]
                   }
-                },
-                "required": [
-                  "max_requests_per_server"
-                ]
-              }
-            },
-            {
-              "if": {
-                "properties": {
-                  "queue_order": {
-                    "const": "shortest_previous_turn"
-                  }
-                },
-                "required": [
-                  "queue_order"
-                ]
-              },
-              "then": {
-                "properties": {
-                  "max_queue_wait_s": {
-                    "type": "number"
-                  }
-                },
-                "required": [
-                  "max_queue_wait_s"
                 ]
               }
             },
@@ -4405,11 +4398,11 @@
               ]
             },
             "queue_order": {
-              "description": "Pooled generation dispatch: the order waiting requests get a seat in. 'priority' (the default): highest request priority first. 'shortest_previous_turn': shortest seat time of the conversation's previous request first, a request without one at its arrival position (needs max_requests_per_server and max_queue_wait_s).",
-              "enum": [
-                "priority",
-                "shortest_previous_turn",
-                null
+              "description": "Pooled generation dispatch: the order waiting requests get a seat in, in any case. 'priority' (the default): highest request priority first. 'shortest_previous_turn': shortest seat time of the conversation's previous request first, a request without one at its arrival position (needs max_requests_per_server and max_queue_wait_s).",
+              "pattern": "^(?:[pP][rR][iI][oO][rR][iI][tT][yY]|[sS][hH][oO][rR][tT][eE][sS][tT]_[pP][rR][eE][vV][iI][oO][uU][sS]_[tT][uU][rR][nN])$(?![\\s\\S])",
+              "type": [
+                "string",
+                "null"
               ]
             },
             "type": {
@@ -12898,7 +12891,8 @@
                 "properties": {
                   "queue_order": {
                     "not": {
-                      "const": "shortest_previous_turn"
+                      "pattern": "^(?:[sS][hH][oO][rR][tT][eE][sS][tT]_[pP][rR][eE][vV][iI][oO][uU][sS]_[tT][uU][rR][nN])$(?![\\s\\S])",
+                      "type": "string"
                     }
                   }
                 }

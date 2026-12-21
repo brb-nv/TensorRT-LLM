@@ -813,14 +813,26 @@ def _serve_schema() -> dict:
     return schema
 
 
+def _whole_any_case(*tokens: str) -> str:
+    """A pattern matching a whole string equal to one of ``tokens`` in any case."""
+    return "^(?:" + "|".join(_any_case(token) for token in tokens) + r")$(?![\s\S])"
+
+
+def _shortest_previous_turn() -> dict:
+    """The queue_order value shortest_previous_turn, which extract_disagg_cfg() matches in any case."""
+    from tensorrt_llm.serve.seat_pool import ORDER_SHORTEST_PREVIOUS_TURN
+
+    return {"type": "string", "pattern": _whole_any_case(ORDER_SHORTEST_PREVIOUS_TURN)}
+
+
 def _router_schema(router_type: dict) -> dict:
     """Validate pooled dispatch and conversation options in a disaggregated server's router.
 
-    Mirrors extract_disagg_cfg() (max_queue_wait_s and queue_order need max_requests_per_server, and
-    queue_order shortest_previous_turn needs max_queue_wait_s),
-    create_router() (pooling needs the load_balancing type, matched case-insensitively),
-    PooledLoadBalancingRouter (no use_tokens) and SeatPool (seats an integer >= 1, wait > 0, one of its
-    queue orders). A null value is unset, as at runtime.
+    Mirrors extract_disagg_cfg() (max_queue_wait_s needs max_requests_per_server; queue_order is one
+    of the SeatPool queue orders in any case, and shortest_previous_turn needs max_requests_per_server
+    and max_queue_wait_s), create_router() (pooling needs the load_balancing type, matched
+    case-insensitively), PooledLoadBalancingRouter (no use_tokens) and SeatPool (seats an integer >= 1,
+    wait > 0). A null value is unset, as at runtime.
     """
     from tensorrt_llm.serve.seat_pool import QUEUE_ORDERS
 
@@ -857,11 +869,13 @@ def _router_schema(router_type: dict) -> dict:
                 "first (needs max_requests_per_server).",
             },
             "queue_order": {
-                "enum": [*QUEUE_ORDERS, None],
-                "description": "Pooled generation dispatch: the order waiting requests get a seat in. "
-                "'priority' (the default): highest request priority first. 'shortest_previous_turn': "
-                "shortest seat time of the conversation's previous request first, a request without "
-                "one at its arrival position (needs max_requests_per_server and max_queue_wait_s).",
+                "type": ["string", "null"],
+                "pattern": _whole_any_case(*QUEUE_ORDERS),
+                "description": "Pooled generation dispatch: the order waiting requests get a seat in, "
+                "in any case. 'priority' (the default): highest request priority first. "
+                "'shortest_previous_turn': shortest seat time of the conversation's previous request "
+                "first, a request without one at its arrival position (needs max_requests_per_server "
+                "and max_queue_wait_s).",
             },
         },
         "additionalProperties": True,
@@ -880,12 +894,13 @@ def _router_schema(router_type: dict) -> dict:
                 "then": _is_set_to("max_requests_per_server", {"type": "integer"}),
             },
             {
-                "if": _is_set_to("queue_order", {"type": "string"}),
-                "then": _is_set_to("max_requests_per_server", {"type": "integer"}),
-            },
-            {
-                "if": _is_set_to("queue_order", {"const": "shortest_previous_turn"}),
-                "then": _is_set_to("max_queue_wait_s", {"type": "number"}),
+                "if": _is_set_to("queue_order", _shortest_previous_turn()),
+                "then": {
+                    "allOf": [
+                        _is_set_to("max_requests_per_server", {"type": "integer"}),
+                        _is_set_to("max_queue_wait_s", {"type": "number"}),
+                    ]
+                },
             },
             {
                 "if": _is_set_to("max_requests_per_server", {"type": "integer"}),
@@ -977,9 +992,7 @@ def generate_disagg_schema() -> dict:
                     "generation_servers": {
                         "properties": {
                             "router": {
-                                "properties": {
-                                    "queue_order": {"not": {"const": "shortest_previous_turn"}}
-                                }
+                                "properties": {"queue_order": {"not": _shortest_previous_turn()}}
                             }
                         }
                     }
