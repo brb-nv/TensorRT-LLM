@@ -800,6 +800,85 @@ async def test_pooled_select_waits_outside_the_reservation_lock():
     assert coordinator._reservation_tasks == {}
 
 
+def _shortest_turn_coordinator() -> DisaggCoordinatorService:
+    config = DisaggServerConfig(
+        server_configs=[CtxGenServerConfig(type="gen", hostname="g", port=1)],
+        ctx_router_config=RouterConfig(type="round_robin", server_role=ServerRole.CONTEXT),
+        gen_router_config=RouterConfig(
+            type="load_balancing",
+            server_role=ServerRole.GENERATION,
+            args={
+                "max_requests_per_server": 1,
+                "max_queue_wait_s": 600.0,
+                "queue_order": "shortest_previous_turn",
+            },
+        ),
+    )
+    return DisaggCoordinatorService(config, _client_factory, reservation_timeout_secs=60)
+
+
+async def _until(condition) -> None:
+    for _ in range(500):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not met")
+
+
+@pytest.mark.asyncio
+async def test_fleet_worker_sizes_conversations_at_the_coordinator() -> None:
+    """Worker routing key -> /select -> coordinator queue; /finish sizes on success only."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    coordinator = _shortest_turn_coordinator()
+    pool = coordinator.gen_router._pool
+    clock = _Clock()
+    pool._clock = clock
+
+    async def select(request):
+        body = msgpack.unpackb(await request.read(), raw=False)
+        server, info, req_id = await coordinator.select(
+            body["role"], body["routing_key"], body["req_id"], body["exclude_server"]
+        )
+        reply = {"server": server, "info": info, "req_id": req_id}
+        return web.Response(body=msgpack.packb(reply), content_type="application/msgpack")
+
+    async def finish(request):
+        body = msgpack.unpackb(await request.read(), raw=False)
+        items = body.get("items") or [[body["req_id"], body.get("success", True)]]
+        for req_id, success in items:
+            await coordinator.finish(body["role"], req_id, success)
+        return web.Response(body=msgpack.packb({}), content_type="application/msgpack")
+
+    app = web.Application()
+    app.router.add_post("/select", select)
+    app.router.add_post("/finish", finish)
+    async with TestServer(app) as server:
+        worker = CoordinatorDelegatingRouter(
+            f"http://{server.host}:{server.port}",
+            _router(servers=("g:1",), cap=600.0, order="shortest_previous_turn"),
+            "generation",
+            5.0,
+        )
+        try:
+            for rid, conv, seconds, success in [
+                (1, "long", 8.0, True),
+                (2, "short", 2.0, True),
+                (3, "failed", 1.0, False),
+            ]:
+                request = _gen_request(rid)
+                request.conversation_params = ConversationParams(conversation_id=conv)
+                assert (await worker.get_next_server(request))[0] == "g:1"
+                assert pool._seated[rid][0] == conv
+                clock.now += seconds
+                await worker.finish_request(request, success=success)
+                await _until(lambda: rid not in pool._seated)
+        finally:
+            await worker.close()
+    assert pool._sizes == {"long": 8.0, "short": 2.0}
+
+
 def test_delegating_router_waits_longer_for_a_pooled_select():
     pooled = CoordinatorDelegatingRouter("http://c:1", _router(), "generation", 5.0)
     plain = CoordinatorDelegatingRouter(
