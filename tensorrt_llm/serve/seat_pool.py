@@ -24,9 +24,11 @@ the order of the generation server's ``AgingPriorityWaitingQueue``).
 
 With order shortest_previous_turn, the pool ignores the request priority. A request's size is the
 seat time of its conversation's last successful request, read when the request joins the queue.
-The conversation is the request's routing id, and the seat time runs from placement to finish.
-Waiters that are not aged go shortest first, ties in arrival order. A request without a size
-keeps its arrival position: no request that arrived after it goes ahead of it.
+The conversation is the request's routing id (none for an id the server generated for one request),
+and the seat time runs from placement to finish, so with several requests of one conversation at
+once the last to finish sets its size. Waiters that are not aged go shortest first, ties in arrival
+order. A request without a size keeps its arrival position: among the waiters that may use a freed
+server, no request that arrived after it goes ahead of it.
 
 A request that comes from a finished context phase carries ``orig_elapsed_s``, its time since it
 reached the orchestrator: its wait counts from that arrival. With ``kv_transfer_timeout_s`` (the
