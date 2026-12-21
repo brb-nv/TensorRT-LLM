@@ -22,10 +22,10 @@ they joined this queue. With ``max_wait_s``, a request that has waited that long
 arrival goes ahead of every request that has not, earliest arrival first (``(arrival, seq)``,
 the order of the generation server's ``AgingPriorityWaitingQueue``).
 
-With order shortest_previous_turn, the request priority is not used. Each request of a
-conversation (its routing id) is sized by the seconds the conversation's previous request held a
-seat, from placement to finish. Waiters that are not aged go shortest first, ties in arrival
-order. A request without a size, the first of its conversation or one without a conversation,
+With order shortest_previous_turn, the pool ignores the request priority. A request's size is the
+seat time of its conversation's last successful request, read when the request joins the queue.
+The conversation is the request's routing id, and the seat time runs from placement to finish.
+Waiters that are not aged go shortest first, ties in arrival order. A request without a size
 keeps its arrival position: no request that arrived after it goes ahead of it.
 
 A request that comes from a finished context phase carries ``orig_elapsed_s``, its time since it
@@ -49,7 +49,7 @@ import math
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar, Union
 
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
 from tensorrt_llm.logger import logger
@@ -101,23 +101,28 @@ class Waiter:
     entered: float = 0.0
     # False once it left the queue; its heap entries are then skipped.
     queued: bool = True
-    # With shortest_previous_turn: its conversation (routing id) and the seconds that
-    # conversation's previous request held a seat, or None if unknown.
+    # With shortest_previous_turn: its conversation (routing id) and the seat time of that
+    # conversation's last successful request when it joined, or None if unknown.
     conversation_id: Optional[str] = None
     size_s: Optional[float] = None
+
+
+# A ranked heap key: -priority, or (size_s, arrival) with shortest_previous_turn.
+_Rank = Union[float, Tuple[float, float]]
+_Entry = TypeVar("_Entry", Tuple[_Rank, int, Waiter], Tuple[float, int, Waiter])
 
 
 class _Bucket:
     """The waiters that exclude one server: by (-priority, seq) and by (arrival, seq).
 
-    With by_size, waiters with a size are ordered by ((size, arrival), seq) in by_priority and
-    those without one by (arrival, seq) in unsized.
+    ranked holds the (-priority, seq) entries. With by_size, it holds ((size, arrival), seq)
+    entries of the waiters with a size instead, and unsized holds the others by (arrival, seq).
     """
 
-    __slots__ = ("by_priority", "by_arrival", "unsized", "by_size", "live")
+    __slots__ = ("ranked", "by_arrival", "unsized", "by_size", "live")
 
     def __init__(self, by_size: bool = False) -> None:
-        self.by_priority: List[Tuple[Any, int, Waiter]] = []
+        self.ranked: List[Tuple[_Rank, int, Waiter]] = []
         self.by_arrival: List[Tuple[float, int, Waiter]] = []
         self.unsized: List[Tuple[float, int, Waiter]] = []
         self.by_size = by_size
@@ -125,32 +130,38 @@ class _Bucket:
 
     def push(self, waiter: Waiter) -> None:
         if not self.by_size:
-            heapq.heappush(self.by_priority, (-waiter.priority, waiter.seq, waiter))
+            heapq.heappush(self.ranked, (-waiter.priority, waiter.seq, waiter))
         elif waiter.size_s is None:
             heapq.heappush(self.unsized, (waiter.arrival, waiter.seq, waiter))
         else:
-            heapq.heappush(self.by_priority, ((waiter.size_s, waiter.arrival), waiter.seq, waiter))
+            heapq.heappush(self.ranked, ((waiter.size_s, waiter.arrival), waiter.seq, waiter))
         heapq.heappush(self.by_arrival, (waiter.arrival, waiter.seq, waiter))
         self.live += 1
 
     def discard(self) -> None:
         """One of its waiters left; drop the entries of departed waiters once they dominate.
 
-        Either heap can hold them: a granted waiter leaves ``by_priority`` at its head, while
-        ``by_arrival`` is popped only with a wait cap.
+        Any heap can hold them: a granted waiter leaves ``ranked`` or ``unsized`` at its head,
+        while ``by_arrival`` is popped only with a wait cap.
         """
         self.live -= 1
         if (
-            max(len(self.by_priority) + len(self.unsized), len(self.by_arrival))
+            max(len(self.ranked) + len(self.unsized), len(self.by_arrival))
             > 2 * self.live + _COMPACT_SLACK
         ):
-            for name in ("by_priority", "by_arrival", "unsized"):
-                heap = [e for e in getattr(self, name) if e[2].queued]
-                heapq.heapify(heap)
-                setattr(self, name, heap)
+            self.ranked = self._live(self.ranked)
+            self.by_arrival = self._live(self.by_arrival)
+            self.unsized = self._live(self.unsized)
 
     @staticmethod
-    def _top(heap: List[Tuple[float, int, Waiter]]) -> Optional[Waiter]:
+    def _live(heap: List[_Entry]) -> List[_Entry]:
+        """The entries of the waiters still queued, as a heap."""
+        live = [e for e in heap if e[2].queued]
+        heapq.heapify(live)
+        return live
+
+    @staticmethod
+    def _top(heap: List[_Entry]) -> Optional[Waiter]:
         while heap and not heap[0][2].queued:
             heapq.heappop(heap)
         return heap[0][2] if heap else None
@@ -168,11 +179,11 @@ class _Bucket:
         oldest = self.aged(now, max_wait_s)
         if oldest is not None:
             return oldest
-        return self._top(self.by_priority)
+        return self._top(self.ranked)
 
     def shortest(self) -> Tuple[Optional[Waiter], Optional[Waiter]]:
         """With by_size: its shortest sized waiter and its earliest unsized one."""
-        return self._top(self.by_priority), self._top(self.unsized)
+        return self._top(self.ranked), self._top(self.unsized)
 
 
 def _pct(values: List[float], q: float) -> float:
@@ -433,7 +444,7 @@ class SeatPool:
             return best_sized[1], best_sized[2]
         return None
 
-    def release(self, rid: int, success: bool) -> None:
+    def record_finish(self, rid: int, success: bool) -> None:
         """A seated request finished; if it succeeded, its seat time sizes its conversation."""
         seated = self._seated.pop(rid, None)
         if seated is None or not success:

@@ -1303,7 +1303,8 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
     def routing_key(self, request: OpenAIRequest) -> dict:
         """The parent's key plus the priority and, past the context phase, ``orig_elapsed_s``.
 
-        With shortest_previous_turn, also the request's conversation_id.
+        With shortest_previous_turn, also its routing id as conversation_id: the
+        conversation_id, or the subagent parent id when one is set.
         """
         key = super().routing_key(request)
         key["priority"] = priority_or_default(self._request_priority(request))
@@ -1452,7 +1453,7 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                     ValueError(
                         "generation request finished while waiting for a seat"))
             return
-        self._pool.release(rid, success)
+        self._pool.record_finish(rid, success)
         # Release on the state the seat was taken from, even if its server has
         # left (and maybe rejoined) since.
         state = self._seat_state.pop(rid, None)
