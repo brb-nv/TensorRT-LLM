@@ -1160,6 +1160,7 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
             order=ORDER_PRIORITY if queue_order is None else queue_order)
         self._by_previous_turn = (
             self._pool.order == ORDER_SHORTEST_PREVIOUS_TURN)
+        self._warned_unsized_key = False
         # The server state each granted seat was taken from, by request id.
         self._seat_state: dict[int, ServerState] = {}
         # Removed servers that still have seated requests, by server.
@@ -1296,9 +1297,16 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
         return getattr(params, "orig_elapsed_s", None)
 
     def _conversation_id(self, request: OpenAIRequest) -> Optional[str]:
-        """The request's routing id with shortest_previous_turn, else None."""
-        if (not self._by_previous_turn
-                or getattr(request, "conversation_params", None) is None):
+        """The request's routing id with shortest_previous_turn, else None.
+
+        An id the server generated for one request (a sub-agent call with only its
+        parent's header) names no conversation.
+        """
+        params = getattr(request, "conversation_params", None)
+        if not self._by_previous_turn or params is None:
+            return None
+        if (getattr(params, "generated_for_one_request", False)
+                and getattr(params, "subagent_affinity_id", None) is None):
             return None
         return get_request_routing_id(request)
 
@@ -1306,16 +1314,17 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
         """The parent's key plus the priority and, past the context phase, ``orig_elapsed_s``.
 
         With shortest_previous_turn, also its routing id as conversation_id: the
-        conversation_id, or the subagent parent id when one is set.
+        conversation_id, or the subagent parent id when one is set; None for a request
+        without one, or with an id generated for that request alone.
         """
         key = super().routing_key(request)
         key["priority"] = priority_or_default(self._request_priority(request))
         orig_elapsed_s = self._orig_elapsed_s(request)
         if orig_elapsed_s is not None:
             key["orig_elapsed_s"] = orig_elapsed_s
-        conversation_id = self._conversation_id(request)
-        if conversation_id is not None:
-            key["conversation_id"] = conversation_id
+        if self._by_previous_turn:
+            # Present even when None: the coordinator checks that the worker sizes requests.
+            key["conversation_id"] = self._conversation_id(request)
         return key
 
     def _on_servers_updated(self, old_servers: list[str],
@@ -1500,6 +1509,15 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                 "request ID")
         self._validate_servers_available()
         routing_key = routing_key or {}
+        if (self._by_previous_turn and "conversation_id" not in routing_key
+                and not self._warned_unsized_key):
+            self._warned_unsized_key = True
+            logger.warning(
+                "queue_order is shortest_previous_turn, but a /select routing key "
+                "has no conversation_id: the worker's generation router does not "
+                "set queue_order shortest_previous_turn, so its requests keep "
+                "their arrival position; give the workers the same router config"
+            )
         server = await self._acquire(
             req_id,
             routing_key.get("priority"),

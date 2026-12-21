@@ -66,9 +66,11 @@ _COMPACT_SLACK = 64
 ORDER_PRIORITY = "priority"
 ORDER_SHORTEST_PREVIOUS_TURN = "shortest_previous_turn"
 QUEUE_ORDERS = (ORDER_PRIORITY, ORDER_SHORTEST_PREVIOUS_TURN)
-# The most conversations shortest_previous_turn keeps a seat time for; the least recently updated
-# one is dropped first.
+# The most conversations shortest_previous_turn keeps a seat time for by default; the least recently
+# updated one is dropped first.
 MAX_SIZED_CONVERSATIONS = 100000
+# A longer conversation id is not sized: its requests keep their arrival position.
+MAX_CONVERSATION_ID_LENGTH = 256
 
 
 class NoGenerationSeatError(ValueError):
@@ -76,6 +78,16 @@ class NoGenerationSeatError(ValueError):
 
     The server is overloaded rather than faulty; the disaggregated server answers 503.
     """
+
+
+def is_positive_number(value: Any) -> bool:
+    """Whether ``value`` is a finite real number > 0 (not a bool)."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
 
 
 def priority_or_default(priority: Any) -> float:
@@ -203,11 +215,20 @@ class SeatPool:
         clock: Callable[[], float] = time.monotonic,
         kv_transfer_timeout_s: Optional[float] = None,
         order: str = ORDER_PRIORITY,
+        max_sized_conversations: int = MAX_SIZED_CONVERSATIONS,
     ) -> None:
         if isinstance(seats, bool) or not isinstance(seats, int) or seats < 1:
             raise ValueError(f"max_requests_per_server={seats!r} must be an integer >= 1")
-        if max_wait_s is not None and not (math.isfinite(max_wait_s) and max_wait_s > 0.0):
+        if max_wait_s is not None and not is_positive_number(max_wait_s):
             raise ValueError(f"max_queue_wait_s={max_wait_s!r} must be a positive number or None")
+        if (
+            isinstance(max_sized_conversations, bool)
+            or not isinstance(max_sized_conversations, int)
+            or max_sized_conversations < 1
+        ):
+            raise ValueError(
+                f"max_sized_conversations={max_sized_conversations!r} must be an integer >= 1"
+            )
         if order not in QUEUE_ORDERS:
             raise ValueError(f"queue_order={order!r} must be one of {', '.join(QUEUE_ORDERS)}")
         if order == ORDER_SHORTEST_PREVIOUS_TURN and max_wait_s is None:
@@ -222,6 +243,7 @@ class SeatPool:
         # request id -> (conversation, placement time) of the seated requests of a conversation.
         self._sizes: "OrderedDict[str, float]" = OrderedDict()
         self._seated: Dict[int, Tuple[str, float]] = {}
+        self._max_sized_conversations = max_sized_conversations
         self.max_wait_s = max_wait_s
         self.kv_transfer_timeout_s = kv_transfer_timeout_s
         self._clock = clock
@@ -315,7 +337,11 @@ class SeatPool:
             deadline=deadline,
             entered=now,
         )
-        if self._by_size and isinstance(conversation_id, str):
+        if (
+            self._by_size
+            and isinstance(conversation_id, str)
+            and len(conversation_id) <= MAX_CONVERSATION_ID_LENGTH
+        ):
             waiter.conversation_id = conversation_id
             waiter.size_s = self._sizes.get(conversation_id)
         self._waiters[rid] = waiter
@@ -455,7 +481,7 @@ class SeatPool:
         conversation_id, placed_at = seated
         self._sizes[conversation_id] = max(0.0, self._clock() - placed_at)
         self._sizes.move_to_end(conversation_id)
-        while len(self._sizes) > MAX_SIZED_CONVERSATIONS:
+        while len(self._sizes) > self._max_sized_conversations:
             self._sizes.popitem(last=False)
 
     def record_grant(self, waiter: Waiter) -> None:

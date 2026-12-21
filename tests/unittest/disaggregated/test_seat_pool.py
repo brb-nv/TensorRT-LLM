@@ -78,9 +78,12 @@ def test_priority_or_default():
         assert priority_or_default(bad) == DEFAULT_REQUEST_PRIORITY
 
 
-@pytest.mark.parametrize("seats, cap", [(0, None), (True, None), (1.5, None), (1, 0.0), (1, -1.0)])
+@pytest.mark.parametrize(
+    "seats, cap",
+    [(0, None), (True, None), (1.5, None), (1, 0.0), (1, -1.0), (1, True), (1, float("inf"))],
+)
 def test_pool_rejects_bad_options(seats, cap):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="max_requests_per_server|max_queue_wait_s"):
         SeatPool(seats, cap)
 
 
@@ -343,16 +346,28 @@ def test_pool_shortest_previous_turn_counts_arrival_from_the_orchestrator() -> N
     assert pool.pick(["s"])[0].rid == 2
 
 
-def test_pool_shortest_previous_turn_forgets_the_least_recently_sized(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(seat_pool, "MAX_SIZED_CONVERSATIONS", 2)
+def test_pool_shortest_previous_turn_forgets_the_least_recently_sized() -> None:
     clock = _Clock()
-    pool = SeatPool(1, max_wait_s=600.0, clock=clock, order="shortest_previous_turn")
+    pool = SeatPool(
+        1,
+        max_wait_s=600.0,
+        clock=clock,
+        order="shortest_previous_turn",
+        max_sized_conversations=2,
+    )
     for rid, (conv, seconds) in enumerate([("a", 1.0), ("b", 2.0), ("a", 3.0), ("c", 4.0)]):
         _seat_turn(pool, clock, 100 + rid, conv, seconds)
     assert pool._sizes == {"a": 3.0, "c": 4.0}
     assert pool.add(1, None, None, None, conversation_id="b").size_s is None
+
+
+def test_pool_shortest_previous_turn_does_not_size_an_overlong_id() -> None:
+    clock = _Clock()
+    pool = SeatPool(1, max_wait_s=600.0, clock=clock, order="shortest_previous_turn")
+    long_id = "x" * (seat_pool.MAX_CONVERSATION_ID_LENGTH + 1)
+    _seat_turn(pool, clock, 100, long_id, 1.0)
+    assert pool._sizes == {} and not pool._seated
+    assert pool.add(1, None, None, None, conversation_id=long_id).conversation_id is None
 
 
 def test_pool_shortest_previous_turn_respects_excluded_servers() -> None:
@@ -429,7 +444,8 @@ def test_routing_key_carries_the_conversation_id_with_shortest_previous_turn() -
         model="m", prompt="x", conversation_params=ConversationParams(conversation_id="c1")
     )
     assert router.routing_key(request)["conversation_id"] == "c1"
-    assert "conversation_id" not in router.routing_key(CompletionRequest(model="m", prompt="x"))
+    # Present but None: the coordinator can tell this worker sizes requests.
+    assert router.routing_key(CompletionRequest(model="m", prompt="x"))["conversation_id"] is None
     assert "conversation_id" not in _router().routing_key(request)
     child = CompletionRequest(
         model="m",
@@ -439,6 +455,39 @@ def test_routing_key_carries_the_conversation_id_with_shortest_previous_turn() -
         ),
     )
     assert router.routing_key(child)["conversation_id"] == "parent"
+
+
+@pytest.mark.asyncio
+async def test_an_id_generated_for_one_request_sizes_no_conversation() -> None:
+    """A sub-agent call with only its parent's header gets an id that never recurs."""
+    router = _router(servers=("s0",), cap=600.0, order="shortest_previous_turn")
+    one_off = CompletionRequest(
+        model="m",
+        prompt="x",
+        conversation_params=ConversationParams.for_one_request("subagent:x"),
+    )
+    assert router.routing_key(one_off)["conversation_id"] is None
+    await router.get_next_server(one_off)
+    await router.finish_request(one_off, success=True)
+    assert router._pool._sizes == {}
+    one_off.conversation_params.subagent_affinity_id = "parent"
+    assert router.routing_key(one_off)["conversation_id"] == "parent"
+
+
+@pytest.mark.asyncio
+async def test_coordinator_warns_once_about_a_key_without_conversation_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    warnings = []
+    monkeypatch.setattr(router_module.logger, "warning", warnings.append)
+    router = _router(servers=("s0",), seats=4, cap=600.0, order="shortest_previous_turn")
+    await router.get_next_server_by_key({"conversation_id": None}, req_id=1)
+    assert warnings == []
+    await router.get_next_server_by_key({"priority": 0.5}, req_id=2)
+    await router.get_next_server_by_key({"priority": 0.5}, req_id=3)
+    assert len(warnings) == 1 and "no conversation_id" in warnings[0]
+    await _router(servers=("s0",)).get_next_server_by_key({}, req_id=4)
+    assert len(warnings) == 1
 
 
 @pytest.mark.asyncio
