@@ -309,6 +309,14 @@ class DisaggServerConfig():
     # Generation priority from the predicted output length; None: off.
     output_length_prediction: Optional[OutputLengthPredictionConfig] = None
 
+    def __post_init__(self) -> None:
+        # A config built in code gets the pooled dispatch checks of a parsed one.
+        if self.ctx_router_config is not None or self.gen_router_config is not None:
+            _check_pooled_router_args(
+                self.ctx_router_config.args if self.ctx_router_config else {},
+                self.gen_router_config.args if self.gen_router_config else {},
+                self.output_length_prediction is not None)
+
 
 class MetadataServerConfig(StrictBaseModel):
     """Settings of the metadata server that context and generation servers register with."""

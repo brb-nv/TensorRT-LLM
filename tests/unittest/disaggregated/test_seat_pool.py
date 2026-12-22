@@ -800,6 +800,27 @@ async def test_pooled_select_waits_outside_the_reservation_lock():
     assert coordinator._reservation_tasks == {}
 
 
+@pytest.mark.parametrize(
+    "gen_args, error",
+    [
+        ({"queue_order": "shortest_previous_turn"}, "needs max_requests_per_server"),
+        (
+            {"max_requests_per_server": 1, "queue_order": "shortest_previous_turn"},
+            "needs max_queue_wait_s",
+        ),
+    ],
+    ids=["no_seat_cap", "no_wait_cap"],
+)
+def test_a_config_built_in_code_gets_the_pooled_dispatch_checks(gen_args, error):
+    with pytest.raises(ValueError, match=error):
+        DisaggServerConfig(
+            server_configs=[CtxGenServerConfig(type="gen", hostname="g", port=1)],
+            gen_router_config=RouterConfig(
+                type="load_balancing", server_role=ServerRole.GENERATION, args=gen_args
+            ),
+        )
+
+
 def _shortest_turn_coordinator() -> DisaggCoordinatorService:
     config = DisaggServerConfig(
         server_configs=[CtxGenServerConfig(type="gen", hostname="g", port=1)],
