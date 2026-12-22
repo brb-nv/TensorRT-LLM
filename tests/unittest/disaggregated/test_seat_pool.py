@@ -346,15 +346,12 @@ def test_pool_shortest_previous_turn_counts_arrival_from_the_orchestrator() -> N
     assert pool.pick(["s"])[0].rid == 2
 
 
-def test_pool_shortest_previous_turn_forgets_the_least_recently_sized() -> None:
+def test_pool_shortest_previous_turn_forgets_the_least_recently_sized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(seat_pool, "MAX_SIZED_CONVERSATIONS", 2)
     clock = _Clock()
-    pool = SeatPool(
-        1,
-        max_wait_s=600.0,
-        clock=clock,
-        order="shortest_previous_turn",
-        max_sized_conversations=2,
-    )
+    pool = SeatPool(1, max_wait_s=600.0, clock=clock, order="shortest_previous_turn")
     for rid, (conv, seconds) in enumerate([("a", 1.0), ("b", 2.0), ("a", 3.0), ("c", 4.0)]):
         _seat_turn(pool, clock, 100 + rid, conv, seconds)
     assert pool._sizes == {"a": 3.0, "c": 4.0}
