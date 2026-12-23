@@ -71,6 +71,7 @@ from tensorrt_llm.serve.router import (
     LoadBalancingRouter,
     Router,
 )
+from tensorrt_llm.serve.seat_pool import ORDER_SHORTEST_PREVIOUS_TURN, SeatPool
 
 pytestmark = pytest.mark.cpu_only
 
@@ -118,7 +119,18 @@ async def test_worker_clock_calibration_uses_global_clock():
 
 
 _RESPONSES_DELTA = b"event: response.output_text.delta\ndata: {}\n\n"
-_RESPONSES_COMPLETED = b'event: response.completed\ndata: {"type": "response.completed"}\n\n'
+
+
+def _responses_event(kind: str) -> bytes:
+    return f'event: response.{kind}\ndata: {{"type": "response.{kind}"}}\n\n'.encode()
+
+
+class _SeatClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
 
 
 @pytest.fixture
@@ -589,35 +601,62 @@ class TestOpenAIHttpClient:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "dummy_data, success",
+        "read_to_eof", [False, True], ids=["closed_after_event", "read_to_eof"]
+    )
+    @pytest.mark.parametrize(
+        "dummy_data, sized, ended",
         [
-            ([_RESPONSES_DELTA, _RESPONSES_COMPLETED], True),
-            ([_RESPONSES_DELTA + _RESPONSES_COMPLETED[:20], _RESPONSES_COMPLETED[20:]], True),
-            ([_RESPONSES_DELTA + _RESPONSES_COMPLETED], True),
-            ([_RESPONSES_COMPLETED[:-1], b"\n"], True),
-            ([_RESPONSES_DELTA, b"event: response.failed\ndata: {}\n\n"], False),
-            ([_RESPONSES_DELTA, _RESPONSES_COMPLETED[:-1]], False),
+            ([_RESPONSES_DELTA, _responses_event("completed")], True, True),
+            (
+                [
+                    _RESPONSES_DELTA + _responses_event("completed")[:20],
+                    _responses_event("completed")[20:],
+                ],
+                True,
+                True,
+            ),
+            ([_responses_event("completed")[:-1], b"\n"], True, True),
+            ([_RESPONSES_DELTA, _responses_event("incomplete")], False, True),
+            ([_RESPONSES_DELTA, _responses_event("failed")], False, True),
+            ([_RESPONSES_DELTA, _responses_event("completed")[:-1]], False, False),
             (
                 [
                     b'event: response.output_text.delta\ndata: {"t": "event: response.completed"}\n\n'
                 ],
                 False,
+                False,
             ),
         ],
         ids=[
-            "own_chunk",
+            "completed",
             "split",
-            "with_last_event",
             "split_at_the_delimiter",
+            "incomplete",
             "failed",
             "partial",
             "in_payload",
         ],
     )
-    async def test_responses_stream_closed_right_after_completed_succeeds(
-        self, openai_client, mock_session, mock_router, dummy_data, success
+    async def test_responses_turn_sizes_its_conversation_only_when_completed(
+        self, openai_client, mock_session, mock_router, dummy_data, sized, ended, read_to_eof
     ):
-        """A consumer may close a Responses stream as soon as it reads a whole response.completed event."""
+        """A Responses turn sizes its conversation only from a whole response.completed event.
+
+        The rule is the same whether the consumer closes the stream right after the event or reads it to the end.
+        Previous turns of 10 s (conversation a) and 5 s (b), then a turn of a that takes 2 s: the next seat goes to
+        a only if that turn sized it.
+        """
+        clock = _SeatClock()
+        pool = SeatPool(1, max_wait_s=600.0, clock=clock, order=ORDER_SHORTEST_PREVIOUS_TURN)
+        for rid, conversation, seconds in ((1, "a", 10.0), (2, "b", 5.0), (3, "a", 2.0)):
+            pool.add(rid, None, None, None, conversation_id=conversation)
+            pool.record_grant(pool.pick(["s"])[0])
+            clock.now += seconds
+            if rid != 3:
+                pool.record_finish(rid, success=True)
+        mock_router.finish_request.side_effect = (
+            lambda request, session, success: pool.record_finish(3, success)
+        )
         request = ResponsesRequest(model="test-model", input="hi", stream=True)
         mock_http_response = AsyncMock()
         mock_http_response.status = 200
@@ -626,21 +665,31 @@ class TestOpenAIHttpClient:
         async def mock_iter_any():
             for data in dummy_data:
                 yield data
-            # Never read: the consumer closes the stream first.
-            yield b": trailer\n\n"
 
         mock_http_response.content = AsyncMock()
         mock_http_response.content.iter_any = mock_iter_any
         mock_http_response.__aenter__ = AsyncMock(return_value=mock_http_response)
         mock_http_response.__aexit__ = AsyncMock()
         mock_session.post.return_value = mock_http_response
+        openai_client._metrics_collector = MagicMock()
 
         response_generator = await openai_client.send_request(request)
-        for _ in dummy_data:
-            await response_generator.__anext__()
-        await response_generator.aclose()
+        if read_to_eof:
+            async for _ in response_generator:
+                pass
+        else:
+            for _ in dummy_data:
+                await response_generator.__anext__()
+            await response_generator.aclose()
 
-        mock_router.finish_request.assert_called_once_with(request, mock_session, success=success)
+        mock_router.finish_request.assert_called_once_with(request, mock_session, success=sized)
+        # A stream cut off before its terminal event counts as an error only when it was not read to the end.
+        assert openai_client._metrics_collector.error_requests.inc.called is not (
+            ended or read_to_eof
+        )
+        pool.add(4, None, None, None, conversation_id="a")
+        pool.add(5, None, None, None, conversation_id="b")
+        assert pool.pick(["s"])[0].rid == (4 if sized else 5)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("together", [False, True], ids=["separate", "same-chunk"])

@@ -100,37 +100,47 @@ _SSE_DONE_TAIL = b"\n" + _SSE_DONE_EVENT
 _RESPONSES_OPENING_EVENTS = frozenset((b"response.created", b"response.in_progress"))
 
 
-class _ResponsesCompletionScan:
-    """Whether a Responses stream has carried a whole `response.completed` event.
+class _ResponsesTerminalScan:
+    """The whole terminal event a Responses stream has carried, if any.
 
-    A whole event is its frame, starting at a frame boundary, and the blank line that closes it. A failed or
-    incomplete response, a partial frame or the event name inside a payload does not count.
+    `kind` is "completed", "incomplete" or "failed" once a whole `response.<kind>` event has passed: its frame,
+    starting at a frame boundary, and the blank line that closes it. A partial frame or an event name inside a
+    payload does not count.
     """
 
-    # JSON payloads escape newlines, so this matches only at a frame boundary.
-    _START = b"\n\nevent: response.completed\n"
+    # JSON payloads escape newlines, so these match only at a frame boundary.
+    _STARTS = {
+        kind: f"\n\nevent: response.{kind}\n".encode()
+        for kind in ("completed", "incomplete", "failed")
+    }
     _END = b"\n\n"
+    _START_TAIL = max(len(start) for start in _STARTS.values()) - 1
 
     def __init__(self) -> None:
         # The stream start counts as a frame boundary.
         self._tail = b"\n\n"
-        self._in_frame = False
-        self.completed = False
+        self._frame_kind: Optional[str] = None
+        self.kind: Optional[str] = None
 
     def feed(self, chunk: bytes) -> None:
-        if self.completed:
+        if self.kind is not None:
             return
         text = self._tail + chunk
         end_from = 0
-        if not self._in_frame:
-            start = text.find(self._START)
-            if start < 0:
-                self._tail = text[-(len(self._START) - 1) :]
+        if self._frame_kind is None:
+            found = [
+                (at, kind, start)
+                for kind, start in self._STARTS.items()
+                if (at := text.find(start)) >= 0
+            ]
+            if not found:
+                self._tail = text[-self._START_TAIL :]
                 return
-            self._in_frame = True
+            at, self._frame_kind, start = min(found)
             # The event line's newline can open the closing blank line.
-            end_from = start + len(self._START) - 1
-        self.completed = text.find(self._END, end_from) >= 0
+            end_from = at + len(start) - 1
+        if text.find(self._END, end_from) >= 0:
+            self.kind = self._frame_kind
         # Inside the frame only a delimiter split across chunks needs the tail.
         self._tail = text[-1:]
 
@@ -836,16 +846,14 @@ class OpenAIHttpClient(OpenAIClient):
         *,
         placement_started_at: Optional[float] = None,
     ) -> AsyncGenerator[Any, None]:
-        success = False
+        ended = False
         renew_task: Optional[asyncio.Task[None]] = None
         # The last bytes of the stream, at least len(_SSE_DONE_TAIL) of them once that many
         # arrived; the stream start counts as a line start.
         tail = b"\n"
         tail_len = len(_SSE_DONE_TAIL)
-        # A Responses stream ends with a response.completed event, not [DONE].
-        responses_scan = (
-            _ResponsesCompletionScan() if isinstance(request, ResponsesRequest) else None
-        )
+        # A Responses stream ends with its terminal event, not [DONE].
+        responses_scan = _ResponsesTerminalScan() if isinstance(request, ResponsesRequest) else None
         try:
             renew_task = self._take_or_start_reservation_renewal(
                 request, req_id, started_at=placement_started_at
@@ -860,21 +868,24 @@ class OpenAIHttpClient(OpenAIClient):
                     if responses_scan is not None:
                         responses_scan.feed(chunk)
                     yield chunk
-            success = True
+            ended = True
         finally:
             # A consumer may close the stream as soon as it reads the last event a worker
-            # sends: [DONE], or a Responses stream's response.completed.
-            if not success and (
+            # sends: [DONE], or a Responses stream's terminal event.
+            if not ended and (
                 tail.endswith(_SSE_DONE_TAIL)
-                or (responses_scan is not None and responses_scan.completed)
+                or (responses_scan is not None and responses_scan.kind is not None)
             ):
-                success = True
+                ended = True
+            # The router sizes the turn only from a completed response, however the stream
+            # ended; a failed or incomplete one keeps the earlier size.
+            success = ended and (responses_scan is None or responses_scan.kind == "completed")
             try:
                 await self._stop_reservation_renewal(renew_task)
             finally:
                 # Own the logical request, including errors before response headers
                 # and cancellation. Individual HTTP attempts must not release it.
-                if not success:
+                if not ended:
                     self._metrics_collector.error_requests.inc()
                 await self._finish_request(request, success=success, req_id=req_id)
 
