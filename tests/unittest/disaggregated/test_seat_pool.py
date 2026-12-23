@@ -203,7 +203,8 @@ def test_pool_pick_does_not_scan_every_waiter(monkeypatch):
 def test_pool_heaps_stay_bounded_under_a_queue_that_never_drains(
     cap: Optional[float], order: str
 ) -> None:
-    """Granted waiters leave every heap, with or without a wait cap: no growth per placement."""
+    """Granted waiters leave every heap and, once finished, the seat records, with or without a wait cap: no growth
+    per placement."""
     if order == seat_pool.ORDER_SHORTEST_PREVIOUS_TURN and cap is None:
         cap = 1e9  # This order needs a cap; one that never ages anyone.
     clock = _Clock()
@@ -221,10 +222,12 @@ def test_pool_heaps_stay_bounded_under_a_queue_that_never_drains(
         add(rid)
         waiter, _ = pool.pick(["s"])
         pool.record_grant(waiter)
+        # A failed finish frees the seat record and keeps the seeded size.
+        pool.record_finish(waiter.rid, success=False)
         bucket = pool._buckets[None]
         assert len(bucket.by_arrival) <= 2 * bucket.live + 64
         assert len(bucket.ranked) + len(bucket.unsized) <= 2 * bucket.live + 64
-    assert len(pool) == live
+    assert len(pool) == live and pool._seated == {}
 
 
 def test_pool_skips_excluded_server():
