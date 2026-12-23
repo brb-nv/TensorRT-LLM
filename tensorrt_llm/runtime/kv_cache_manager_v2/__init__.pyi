@@ -2273,10 +2273,11 @@ class KVCacheManager:
         """
         ...
     def host_drop_stats(self) -> dict[str, int]:
-        """Cumulative hand-off counters, in pages. Lock-free.
+        """Cumulative hand-off counters. Lock-free.
 
-        Keys: `handed`, `ring_full`, `errors`, `waits`, `wait_ns` and `timeouts` (the last three
-        stay 0 unless the ring is lossless).
+        Keys: `handed` and `ring_full` count pages, `errors` failed hand-off calls, `waits` waits
+        for ring slots, `timeouts` the waits that ran out of time, and `wait_ns` the waits' total
+        time in nanoseconds. The last three stay 0 unless the ring is lossless.
         """
         ...
     def cold_page_bytes(self, layer_group_id: int) -> int:

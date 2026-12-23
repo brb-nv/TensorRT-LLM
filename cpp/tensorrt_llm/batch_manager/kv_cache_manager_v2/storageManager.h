@@ -104,7 +104,7 @@ inline constexpr double kHostDropMaxWaitS = 60.0;
 //! Longest teardown wait, in seconds, for ring slots a consumer still holds.
 inline constexpr double kHostDropTeardownMaxWaitS = 5.0;
 
-//! Cumulative host-drop hand-off counters, in pages.
+//! Cumulative host-drop hand-off counters.
 struct HostDropStats
 {
     std::atomic<int64_t> handed{0};   //!< Pages staged in the ring.
@@ -112,7 +112,7 @@ struct HostDropStats
                                       //!< closed before the consumer drained them.
     std::atomic<int64_t> errors{0};   //!< Failed hand-off calls.
     std::atomic<int64_t> waits{0};    //!< Lossless ring only: waits of an evicting thread for released ring slots.
-    std::atomic<int64_t> waitNs{0};   //!< Lossless ring only: their total duration.
+    std::atomic<int64_t> waitNs{0};   //!< Lossless ring only: their total duration, in nanoseconds.
     std::atomic<int64_t> timeouts{0}; //!< Lossless ring only: waits that spent the budget without enough slots.
 };
 
