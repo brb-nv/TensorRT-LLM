@@ -1098,6 +1098,9 @@ class PyExecutor:
     _adp_fetched_early = False
     _adp_early_requests: List[LlmRequest] = []
     _adp_early_fetch_counts = (0, 0)
+    # Cancellation ids of context-only requests that an early fetch held back
+    # until the next _prepare_and_schedule_batch.
+    _adp_early_cancel_ids: List[int] = []
     # True while _adp_fetch_after_launch runs its fetch.
     _adp_fetching_after_launch = False
     # RuntimeHooks.lean_request_admission; read once at construction.
@@ -4910,6 +4913,7 @@ class PyExecutor:
         if not self._adp_early_fetch_armed():
             return
         counts = (self.num_fetch_requests, self.num_fetch_requests_cur_rank)
+        cancel_ids_before = set(self.canceled_req_ids)
         pad_dummy = None
         if (self.active_requests
                 and self.active_requests[-1].is_attention_dp_dummy):
@@ -4928,12 +4932,42 @@ class PyExecutor:
                                         self.num_fetch_requests_cur_rank -
                                         counts[1])
         self.num_fetch_requests, self.num_fetch_requests_cur_rank = counts
+        self._hold_early_context_cancellations(cancel_ids_before)
         self._adp_early_requests = [*self._adp_early_requests, *new_requests]
         self._adp_fetched_early = True
 
+    def _hold_early_context_cancellations(self,
+                                          cancel_ids_before: Set[int]) -> None:
+        """Hold back the cancellations this early fetch added for context-only requests.
+
+        They go back at the next _prepare_and_schedule_batch, before
+        _cancel_waiting_disagg_requests, which also removes a request's wait
+        for its generation peer. _handle_canceled_requests, which runs first
+        otherwise, would leave that wait behind.
+        """
+        context_ids = {
+            req.parent_request_id if req.is_child else req.py_request_id
+            for req in self.active_requests
+            if getattr(req, "is_context_only_request", False) is True
+        }
+        held = [
+            req_id for req_id in self.canceled_req_ids
+            if req_id not in cancel_ids_before and req_id in context_ids
+        ]
+        if not held:
+            return
+        held_set = set(held)
+        self.canceled_req_ids[:] = [
+            req_id for req_id in self.canceled_req_ids if req_id not in held_set
+        ]
+        self._adp_early_cancel_ids = [*self._adp_early_cancel_ids, *held]
+
     def _take_adp_early_fetch(self) -> List[LlmRequest]:
-        """Return the early-fetched requests that are still active, and apply the early fetch's counters."""
+        """Return the early fetch's requests that are still active; apply its counters and held cancellations."""
         self._adp_fetched_early = False
+        if self._adp_early_cancel_ids:
+            self.canceled_req_ids.extend(self._adp_early_cancel_ids)
+            self._adp_early_cancel_ids = []
         fetched_all, fetched_cur_rank = self._adp_early_fetch_counts
         self._adp_early_fetch_counts = (0, 0)
         self.num_fetch_requests += fetched_all

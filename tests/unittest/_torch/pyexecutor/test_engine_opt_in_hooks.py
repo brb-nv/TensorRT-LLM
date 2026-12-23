@@ -298,6 +298,7 @@ def _early_fetch_executor(opted_in: bool = True, **overrides) -> PyExecutor:
     executor._enable_remote_tail_adp = False
     executor._packed_sync_enabled = False
     executor._postlaunch_build = False
+    executor.canceled_req_ids = []
     for name, value in overrides.items():
         setattr(executor, name, value)
     return executor
@@ -391,6 +392,37 @@ def test_requests_failed_after_the_early_fetch_are_not_scheduled():
 
     assert executor._take_adp_early_fetch() == [live]
     assert (executor.num_fetch_requests, executor.num_fetch_requests_cur_rank) == (2, 2)
+
+
+def test_the_early_fetch_leaves_context_cancellations_for_the_next_schedule():
+    """A cancellation the early fetch picks up for a context-only request waits for the next schedule.
+
+    There the disaggregated cancellation also removes the request's wait for its generation peer. Other
+    cancellations stay for this iteration's handling.
+    """
+    executor = _early_fetch_executor()
+    context = SimpleNamespace(
+        is_attention_dp_dummy=False, is_context_only_request=True, is_child=False, py_request_id=7
+    )
+    generation = SimpleNamespace(
+        is_attention_dp_dummy=False, is_context_only_request=False, is_child=False, py_request_id=8
+    )
+    executor.active_requests = [context, generation]
+    executor.canceled_req_ids = [3]
+    executor.num_fetch_requests = 0
+    executor.num_fetch_requests_cur_rank = 0
+
+    def fetch():
+        executor.canceled_req_ids.extend([7, 8])
+        return []
+
+    executor._fetch_and_activate_new_requests = fetch
+    executor._adp_fetch_after_launch()
+
+    assert executor.canceled_req_ids == [3, 8]
+    executor._take_adp_early_fetch()
+    assert executor.canceled_req_ids == [3, 8, 7]
+    assert executor._adp_early_cancel_ids == []
 
 
 # ---- adp_fetch_after_launch: recoverable errors ----------------------------------------------------
