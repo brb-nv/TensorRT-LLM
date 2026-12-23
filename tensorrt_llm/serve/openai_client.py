@@ -101,9 +101,10 @@ _RESPONSES_OPENING_EVENTS = frozenset((b"response.created", b"response.in_progre
 
 
 class _ResponsesCompletionScan:
-    """Whether a Responses stream has carried a whole `response.completed` event: its frame, starting at a frame
-    boundary, and the blank line that closes it. A failed or incomplete response, a partial frame or the event name
-    inside a payload does not count.
+    """Whether a Responses stream has carried a whole `response.completed` event.
+
+    A whole event is its frame, starting at a frame boundary, and the blank line that closes it. A failed or
+    incomplete response, a partial frame or the event name inside a payload does not count.
     """
 
     # JSON payloads escape newlines, so this matches only at a frame boundary.
