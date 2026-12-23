@@ -690,10 +690,10 @@ class OpenAIHttpClient(OpenAIClient):
             # async generator would otherwise leave the router reservation live.
             await resp_generator.__anext__()
             return resp_generator
-        success = False
+        ended = False
+        response = None
         renew_task = self._pending_renewals.pop(req_id, None) if req_id is not None else None
         try:
-            response = None
             async with aclosing(
                 self._post_with_retry(server, url, request, hooks, req_id, fallback_url)
             ) as response_generator:
@@ -705,15 +705,35 @@ class OpenAIHttpClient(OpenAIClient):
                         else:
                             hooks.on_first_token(server, request)
                             hooks.on_resp_done(server, request, response)
-            success = True
+            ended = True
             return response
         finally:
+            responses_completed = (
+                response.status == "completed" if isinstance(response, ResponsesResponse) else None
+            )
             try:
                 await self._stop_reservation_renewal(renew_task)
             finally:
-                if not success:
+                if not ended:
                     self._metrics_collector.error_requests.inc()
-                await self._finish_request(request, success=success, req_id=req_id)
+                await self._finish_request(
+                    request,
+                    success=self._finish_success(ended, responses_completed),
+                    req_id=req_id,
+                )
+
+    def _finish_success(self, ended: bool, responses_completed: Optional[bool]) -> bool:
+        """The success flag the router's finish gets.
+
+        A pooled router sizes the conversation's turn from it, so for that router a Responses turn counts only
+        when it completed, whether streamed or not. Other routers get whether the request ended normally.
+        `responses_completed` is None for a request that is not a Responses request.
+        """
+        if not ended:
+            return False
+        if responses_completed is not None and getattr(self._router, "pooled", False) is True:
+            return responses_completed
+        return True
 
     def _reservation_renewal_interval_s(self) -> Optional[float]:
         interval = getattr(self._router, "reservation_renewal_interval_s", None)
@@ -877,9 +897,9 @@ class OpenAIHttpClient(OpenAIClient):
                 or (responses_scan is not None and responses_scan.kind is not None)
             ):
                 ended = True
-            # The router sizes the turn only from a completed response, however the stream
-            # ended; a failed or incomplete one keeps the earlier size.
-            success = ended and (responses_scan is None or responses_scan.kind == "completed")
+            success = self._finish_success(
+                ended, None if responses_scan is None else responses_scan.kind == "completed"
+            )
             try:
                 await self._stop_reservation_renewal(renew_task)
             finally:
