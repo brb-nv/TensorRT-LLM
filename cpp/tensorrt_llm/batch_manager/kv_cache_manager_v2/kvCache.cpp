@@ -146,10 +146,9 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<L
 
 KvCache::~KvCache()
 {
-    // A closed cache that no Batch holds has nothing to release, so it skips the API lock: a consumer
-    // thread that drops one would otherwise stall behind a lossless host-drop eviction that holds the
-    // lock and waits on that thread, until the wait spends its budget. close() already took it out of
-    // the living caches.
+    // A closed cache that no Batch holds has nothing to release, so it skips the API lock, which a lossless
+    // host-drop eviction may hold while it waits on the thread dropping this cache. close() already took it
+    // out of the living caches.
     if (mClosed.load(std::memory_order_acquire) && mBatch == nullptr)
     {
         return;

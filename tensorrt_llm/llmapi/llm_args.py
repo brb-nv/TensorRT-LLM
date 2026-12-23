@@ -3915,14 +3915,11 @@ class MooncakeStoreConfig(StrictBaseModel):
         telemetry=False,
         description="With host_tier_chain, a host-tier eviction that finds "
         "the chain's hand-off ring full waits for the chain's puts to free "
-        "slots instead of dropping pages without putting them: a page not put "
-        "leaves a gap in its prefix's pool copy, where every later lookup of "
-        "that prefix stops. The waits hold up the executor, so they total at "
-        "most 10 s within any 20 s; beyond that, pages are dropped as without "
-        "this setting. Forced eviction's own host drops (forced eviction at "
-        "the host tier, and the best-effort tail shrink) never wait; the "
-        "capacity eviction a resize or defragmentation then runs waits like "
-        "any other.")
+        "slots instead of dropping pages unput, which would leave a gap where "
+        "later lookups of their prefix stop. The waits hold up the executor, "
+        "so they total at most 10 s within any 20 s; past that, pages are "
+        "dropped as without this setting. Forced eviction's own host drops "
+        "never wait.")
 
     local_reuse_backoff: Literal["off", "align"] = Field(
         "off",

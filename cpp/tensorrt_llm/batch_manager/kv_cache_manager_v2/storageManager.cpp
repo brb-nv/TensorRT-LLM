@@ -1940,9 +1940,8 @@ int64_t StorageManager::_hostDropWaitBudgetNs(int64_t atNs)
 
 void StorageManager::_waitForHostDropSlots(std::unique_lock<std::mutex>& lock, size_t want)
 {
-    // Every wait is charged to one budget over a sliding interval of 2 x maxWait. A wait may take only what is left
-    // of it at its start; the interval ending with this wait then holds this wait and earlier waits that fell inside
-    // the interval ending at its start, so no interval of 2 x maxWait ever holds more than maxWait of waiting.
+    // A wait may take only the budget left at its start, so the interval of 2 x maxWait ending with it holds at most
+    // maxWait of waiting: earlier waits in it also fell in the interval ending at its start.
     int64_t const start = steadyNowNs();
     int64_t const budget = _hostDropWaitBudgetNs(start);
     if (budget <= 0)
@@ -3958,7 +3957,7 @@ void StorageManager::forceEvict(CacheLevel level, TypedVec<PoolGroupIndex, SlotC
             }
         }
         // Forced eviction (resize, defragmentation) hands its host drops off like the capacity eviction that follows
-        // it in shrinkPoolGroup, but never waits for ring slots: a full ring drops them and counts them in ringFull.
+        // it in shrinkPoolGroup, but never waits for ring slots.
         for (auto const& pages : evicted)
         {
             if (level != kHotLevel && !pages.empty())
@@ -5958,8 +5957,8 @@ SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
     std::vector<SharedPtr<Page>> excluded;
     excluded.reserve(toDrop.size());
 
-    // Hand off host pages (which may allocate or copy) before touching allocator state. Like forced eviction's own
-    // drops, the tail shrink never waits for ring slots: a full ring drops them and counts them in ringFull.
+    // Hand off host pages (which may allocate or copy) before touching allocator state, without waiting for ring
+    // slots.
     if (!toDrop.empty() && level != kHotLevel)
     {
         _handOffEvictedPages(toDrop, level, /*mayWait=*/false);

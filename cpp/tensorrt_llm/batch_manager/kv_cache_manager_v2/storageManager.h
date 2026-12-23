@@ -910,7 +910,7 @@ private:
     size_t mHostDropPairsCap = 0;                       //!< Capacity of mHostDropPairsDev, in pairs.
     std::atomic<bool> mHostDropAsync{false};            //!< Whether the ring takes drops.
     bool mHostDropLossless = false;                     //!< Lossless hand-off enabled.
-    int64_t mHostDropMaxWaitNs = 0;                     //!< Lossless waiting budget per window.
+    int64_t mHostDropMaxWaitNs = 0;                     //!< Lossless waiting budget per interval of twice its length.
     size_t mHostDropMinChunk = 0;                       //!< Slots a lossless wait asks for.
     std::deque<std::pair<int64_t, int64_t>> mHostDropWaitSpans; //!< Recent lossless waits, as [start, end) in ns.
     bool mHostDropClosing = false; //!< Set by teardown: nothing more is drained, and releases are lenient.
