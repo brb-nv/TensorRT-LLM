@@ -133,12 +133,18 @@ class HostDropTest : public ::testing::Test
 protected:
     void SetUp() override
     {
+        setUpWith(makeTieredConfig(), 2);
+    }
+
+    //! Builds the manager from `config`, which must give `slotsPerLevel` slots of 2 MiB on the GPU and on the host.
+    void setUpWith(KVCacheManagerConfig const& config, int slotsPerLevel)
+    {
         ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
-        mManager = std::make_shared<KvCacheManager>(makeTieredConfig());
+        mManager = std::make_shared<KvCacheManager>(config);
         mRoot = &mManager->radixTree().addOrGetExisting({});
         auto& storage = mManager->storage();
-        ASSERT_EQ(storage.getStatistics(kHotLevel).total, 2);
-        ASSERT_EQ(storage.getStatistics(kHostLevel).total, 2);
+        ASSERT_EQ(storage.getStatistics(kHotLevel).total, slotsPerLevel);
+        ASSERT_EQ(storage.getStatistics(kHostLevel).total, slotsPerLevel);
         mHotBytes = storage.slotSize(storage.getPoolGroupIndex(kHotLevel, kLifeCycle)).at(PoolIndex{0});
     }
 
@@ -554,22 +560,34 @@ TEST_F(HostDropTest, LosslessBudgetHoldsOverAnySlidingInterval)
         commitRound(); // 16 drops fill the ring; nobody releases a slot
     }
     ASSERT_EQ(storage.hostDropStats().waits.load(), 0);
+    using Clock = std::chrono::steady_clock;
+    auto const seconds = [](Clock::duration d) { return std::chrono::duration<double>(d).count(); };
     // A wait that spends the whole budget ...
-    auto const t0 = std::chrono::steady_clock::now();
+    auto const t0 = Clock::now();
     commitRound();
+    auto const t1 = Clock::now();
     auto const& stats = storage.hostDropStats();
     ASSERT_EQ(stats.timeouts.load(), 1);
-    int64_t const firstWaitNs = stats.waitNs.load();
-    // ... then one starting 2.5 x maxWaitS after it began: half of the first lies in the interval of 2 x maxWaitS
-    // ending there, so only the other half of the budget is left. A budget reset per fixed window would grant it all.
-    std::this_thread::sleep_until(t0
-        + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            std::chrono::duration<double>(2.5 * kMaxWaitS)));
+    double const firstWaitS = static_cast<double>(stats.waitNs.load()) * 1e-9;
+    // ... then one about 2.5 x maxWaitS after it began, which gets the budget less the part of the first wait inside
+    // the interval of 2 x maxWaitS ending at its start: about half of it. A budget reset per fixed window would grant
+    // it all. The bounds use the measured times, so a late start only widens them.
+    std::this_thread::sleep_until(
+        t0 + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(2.5 * kMaxWaitS)));
+    auto const t2 = Clock::now();
     commitRound();
-    double const secondWaitS = static_cast<double>(stats.waitNs.load() - firstWaitNs) * 1e-9;
+    auto const t3 = Clock::now();
+    double const secondWaitS = static_cast<double>(stats.waitNs.load()) * 1e-9 - firstWaitS;
     EXPECT_EQ(stats.waits.load(), 2);
-    EXPECT_GT(secondWaitS, 0.3 * kMaxWaitS);
-    EXPECT_LT(secondWaitS, 0.8 * kMaxWaitS);
+    EXPECT_EQ(stats.timeouts.load(), 2);
+    // The first wait ends in [t0 + firstWaitS, t1]; the second starts in [t2, t3 - secondWaitS].
+    auto const overlap = [&](double firstEndS, double secondStartS)
+    { return std::clamp(firstEndS - (secondStartS - 2 * kMaxWaitS), 0.0, firstWaitS); };
+    double const minOverlapS = overlap(firstWaitS, seconds(t3 - t0) - secondWaitS);
+    double const maxOverlapS = overlap(seconds(t1 - t0), seconds(t2 - t0));
+    double const slackS = 0.1 * kMaxWaitS;
+    EXPECT_GE(secondWaitS, kMaxWaitS - maxOverlapS - slackS);
+    EXPECT_LE(secondWaitS, kMaxWaitS - minOverlapS + slackS);
 }
 
 TEST_F(HostDropTest, RepeatedSetUpMustAskForTheSameLosslessRing)
@@ -596,6 +614,93 @@ TEST_F(HostDropTest, RepeatedSetUpOfARingThatDropsIgnoresTheBudget)
     EXPECT_THROW((void) storage.setUpHostDropRing(
                      /*ringBytes=*/0, HostDropLosslessConfig{.enabled = true, .maxWaitS = 1.0}),
         std::exception);
+}
+
+//! 20 GPU and 20 host slots: committing a third chain of 20 pages drops the first one from the host level in one
+//! eviction, more pages than the 16-slot ring holds.
+class HostDropLargeEvictionTest : public HostDropTest
+{
+protected:
+    static constexpr int kSlotsPerLevel = 20;
+
+    void SetUp() override
+    {
+        auto config = makeTieredConfig();
+        config.cacheTiers.clear();
+        config.cacheTiers.emplace_back(GpuCacheTierConfig{kSlotsPerLevel * (2UL << 20)});
+        config.cacheTiers.emplace_back(HostCacheTierConfig{kSlotsPerLevel * (2UL << 20)});
+        setUpWith(config, kSlotsPerLevel);
+    }
+};
+
+TEST_F(HostDropLargeEvictionTest, LosslessEvictionLargerThanTheRingHandsOffEveryPage)
+{
+    auto& storage = mManager->storage();
+    auto const info = storage.setUpHostDropRing(
+        /*ringBytes=*/0, HostDropLosslessConfig{.enabled = true, .maxWaitS = 10.0, .minChunk = 2});
+    ASSERT_EQ(info.numSlots, 16);
+
+    // As in LosslessRingWaitsForReleasedSlotsInsteadOfDropping, slots come back only once eviction waits for them.
+    std::atomic<bool> stop{false};
+    std::mutex recordsMutex;
+    std::map<std::string, int> seen; // key -> fill byte (-1: not one pattern)
+    StoppingThread consumer(stop,
+        [&]
+        {
+            while (!stop.load())
+            {
+                auto batch = storage.drainHostDrops(4096);
+                if (batch.empty())
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    continue;
+                }
+                while (!stop.load() && storage.hostDropStats().waits.load() == 0)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                std::vector<int32_t> slots;
+                {
+                    std::lock_guard<std::mutex> lock(recordsMutex);
+                    for (auto& record : batch)
+                    {
+                        auto const* data = reinterpret_cast<uint8_t const*>(
+                            info.address + static_cast<uint64_t>(record.slot) * info.slotBytes);
+                        seen[record.key] = allBytesEqual(data, mHotBytes, data[0]) ? int{data[0]} : -1;
+                        slots.push_back(record.slot);
+                    }
+                }
+                storage.releaseHostDropSlots(slots);
+            }
+        });
+    auto const dropped = commitChain(kSlotsPerLevel);
+    commitChain(kSlotsPerLevel); // moves `dropped` to the host level
+    commitChain(kSlotsPerLevel); // drops `dropped` from the host level in one eviction
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        {
+            std::lock_guard<std::mutex> lock(recordsMutex);
+            if (seen.size() >= dropped.size())
+            {
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    consumer.stopAndJoin();
+    std::map<std::string, int> expected;
+    for (auto const& key : dropped)
+    {
+        expected[key] = int{mPatterns.at(key)};
+    }
+    EXPECT_EQ(seen, expected) << "every dropped page was handed off with its own bytes";
+    auto const& stats = storage.hostDropStats();
+    EXPECT_EQ(stats.handed.load(), kSlotsPerLevel);
+    EXPECT_EQ(stats.ringFull.load(), 0);
+    EXPECT_GT(stats.waits.load(), 0) << "the eviction staged a second chunk after waiting for released slots";
+    EXPECT_EQ(stats.timeouts.load(), 0);
+    EXPECT_EQ(stats.errors.load(), 0);
 }
 
 } // namespace
