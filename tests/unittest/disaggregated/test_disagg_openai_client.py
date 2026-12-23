@@ -597,9 +597,22 @@ class TestOpenAIHttpClient:
             ([_RESPONSES_COMPLETED[:-1], b"\n"], True),
             ([_RESPONSES_DELTA, b"event: response.failed\ndata: {}\n\n"], False),
             ([_RESPONSES_DELTA, _RESPONSES_COMPLETED[:-1]], False),
-            ([b'event: response.output_text.delta\ndata: {"t": "event: response.completed"}\n\n'], False),
+            (
+                [
+                    b'event: response.output_text.delta\ndata: {"t": "event: response.completed"}\n\n'
+                ],
+                False,
+            ),
         ],
-        ids=["own_chunk", "split", "with_last_event", "split_at_the_delimiter", "failed", "partial", "in_payload"],
+        ids=[
+            "own_chunk",
+            "split",
+            "with_last_event",
+            "split_at_the_delimiter",
+            "failed",
+            "partial",
+            "in_payload",
+        ],
     )
     async def test_responses_stream_closed_right_after_completed_succeeds(
         self, openai_client, mock_session, mock_router, dummy_data, success

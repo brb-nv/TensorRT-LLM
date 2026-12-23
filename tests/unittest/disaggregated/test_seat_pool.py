@@ -204,7 +204,8 @@ def test_pool_heaps_stay_bounded_under_a_queue_that_never_drains(
     cap: Optional[float], order: str
 ) -> None:
     """Granted waiters leave every heap and, once finished, the seat records, with or without a wait cap: no growth
-    per placement."""
+    per placement.
+    """
     if order == seat_pool.ORDER_SHORTEST_PREVIOUS_TURN and cap is None:
         cap = 1e9  # This order needs a cap; one that never ages anyone.
     clock = _Clock()

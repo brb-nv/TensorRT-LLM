@@ -103,7 +103,8 @@ _RESPONSES_OPENING_EVENTS = frozenset((b"response.created", b"response.in_progre
 class _ResponsesCompletionScan:
     """Whether a Responses stream has carried a whole `response.completed` event: its frame, starting at a frame
     boundary, and the blank line that closes it. A failed or incomplete response, a partial frame or the event name
-    inside a payload does not count."""
+    inside a payload does not count.
+    """
 
     # JSON payloads escape newlines, so this matches only at a frame boundary.
     _START = b"\n\nevent: response.completed\n"
@@ -841,7 +842,9 @@ class OpenAIHttpClient(OpenAIClient):
         tail = b"\n"
         tail_len = len(_SSE_DONE_TAIL)
         # A Responses stream ends with a response.completed event, not [DONE].
-        responses_scan = _ResponsesCompletionScan() if isinstance(request, ResponsesRequest) else None
+        responses_scan = (
+            _ResponsesCompletionScan() if isinstance(request, ResponsesRequest) else None
+        )
         try:
             renew_task = self._take_or_start_reservation_renewal(
                 request, req_id, started_at=placement_started_at
