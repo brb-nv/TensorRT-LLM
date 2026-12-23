@@ -117,6 +117,10 @@ async def test_worker_clock_calibration_uses_global_clock():
     delay.assert_awaited_once_with(0.2)
 
 
+_RESPONSES_DELTA = b"event: response.output_text.delta\ndata: {}\n\n"
+_RESPONSES_COMPLETED = b'event: response.completed\ndata: {"type": "response.completed"}\n\n'
+
+
 @pytest.fixture
 def mock_router():
     """Create a mock router."""
@@ -582,6 +586,48 @@ class TestOpenAIHttpClient:
         mock_router.finish_request.assert_called_once_with(
             streaming_completion_request, mock_session, success=False
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "dummy_data, success",
+        [
+            ([_RESPONSES_DELTA, _RESPONSES_COMPLETED], True),
+            ([_RESPONSES_DELTA + _RESPONSES_COMPLETED[:20], _RESPONSES_COMPLETED[20:]], True),
+            ([_RESPONSES_DELTA + _RESPONSES_COMPLETED], True),
+            ([_RESPONSES_COMPLETED[:-1], b"\n"], True),
+            ([_RESPONSES_DELTA, b"event: response.failed\ndata: {}\n\n"], False),
+            ([_RESPONSES_DELTA, _RESPONSES_COMPLETED[:-1]], False),
+            ([b'event: response.output_text.delta\ndata: {"t": "event: response.completed"}\n\n'], False),
+        ],
+        ids=["own_chunk", "split", "with_last_event", "split_at_the_delimiter", "failed", "partial", "in_payload"],
+    )
+    async def test_responses_stream_closed_right_after_completed_succeeds(
+        self, openai_client, mock_session, mock_router, dummy_data, success
+    ):
+        """A consumer may close a Responses stream as soon as it reads a whole response.completed event."""
+        request = ResponsesRequest(model="test-model", input="hi", stream=True)
+        mock_http_response = AsyncMock()
+        mock_http_response.status = 200
+        mock_http_response.headers = {"Content-Type": "text/event-stream"}
+
+        async def mock_iter_any():
+            for data in dummy_data:
+                yield data
+            # Never read: the consumer closes the stream first.
+            yield b": trailer\n\n"
+
+        mock_http_response.content = AsyncMock()
+        mock_http_response.content.iter_any = mock_iter_any
+        mock_http_response.__aenter__ = AsyncMock(return_value=mock_http_response)
+        mock_http_response.__aexit__ = AsyncMock()
+        mock_session.post.return_value = mock_http_response
+
+        response_generator = await openai_client.send_request(request)
+        for _ in dummy_data:
+            await response_generator.__anext__()
+        await response_generator.aclose()
+
+        mock_router.finish_request.assert_called_once_with(request, mock_session, success=success)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("together", [False, True], ids=["separate", "same-chunk"])

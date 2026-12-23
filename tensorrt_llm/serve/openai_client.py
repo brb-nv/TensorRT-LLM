@@ -100,6 +100,39 @@ _SSE_DONE_TAIL = b"\n" + _SSE_DONE_EVENT
 _RESPONSES_OPENING_EVENTS = frozenset((b"response.created", b"response.in_progress"))
 
 
+class _ResponsesCompletionScan:
+    """Whether a Responses stream has carried a whole `response.completed` event: its frame, starting at a frame
+    boundary, and the blank line that closes it. A failed or incomplete response, a partial frame or the event name
+    inside a payload does not count."""
+
+    # JSON payloads escape newlines, so this matches only at a frame boundary.
+    _START = b"\n\nevent: response.completed\n"
+    _END = b"\n\n"
+
+    def __init__(self) -> None:
+        # The stream start counts as a frame boundary.
+        self._tail = b"\n\n"
+        self._in_frame = False
+        self.completed = False
+
+    def feed(self, chunk: bytes) -> None:
+        if self.completed:
+            return
+        text = self._tail + chunk
+        end_from = 0
+        if not self._in_frame:
+            start = text.find(self._START)
+            if start < 0:
+                self._tail = text[-(len(self._START) - 1) :]
+                return
+            self._in_frame = True
+            # The event line's newline can open the closing blank line.
+            end_from = start + len(self._START) - 1
+        self.completed = text.find(self._END, end_from) >= 0
+        # Inside the frame only a delimiter split across chunks needs the tail.
+        self._tail = text[-1:]
+
+
 def _has_responses_output_event(chunk: bytes) -> bool:
     """Whether an SSE chunk of a Responses stream carries an event past its opening."""
     return any(
@@ -807,6 +840,8 @@ class OpenAIHttpClient(OpenAIClient):
         # arrived; the stream start counts as a line start.
         tail = b"\n"
         tail_len = len(_SSE_DONE_TAIL)
+        # A Responses stream ends with a response.completed event, not [DONE].
+        responses_scan = _ResponsesCompletionScan() if isinstance(request, ResponsesRequest) else None
         try:
             renew_task = self._take_or_start_reservation_renewal(
                 request, req_id, started_at=placement_started_at
@@ -818,12 +853,17 @@ class OpenAIHttpClient(OpenAIClient):
             ) as response_generator:
                 async for chunk in response_generator:
                     tail = chunk if len(chunk) >= tail_len else (tail + chunk)[-tail_len:]
+                    if responses_scan is not None:
+                        responses_scan.feed(chunk)
                     yield chunk
             success = True
         finally:
-            # A consumer may close the stream as soon as it reads [DONE], the last event a
-            # worker sends.
-            if not success and tail.endswith(_SSE_DONE_TAIL):
+            # A consumer may close the stream as soon as it reads the last event a worker
+            # sends: [DONE], or a Responses stream's response.completed.
+            if not success and (
+                tail.endswith(_SSE_DONE_TAIL)
+                or (responses_scan is not None and responses_scan.completed)
+            ):
                 success = True
             try:
                 await self._stop_reservation_renewal(renew_task)
