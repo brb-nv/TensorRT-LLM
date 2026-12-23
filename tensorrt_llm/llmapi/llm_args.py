@@ -3910,6 +3910,19 @@ class MooncakeStoreConfig(StrictBaseModel):
         "10 s by default) to keep the block until it loads, and a removal the "
         "lease still refuses keeps the copy, so the lease must outlast that "
         "lookup-to-load gap and stay below 16.5 s.")
+    host_drop_lossless: bool = Field(
+        False,
+        telemetry=False,
+        description="With host_tier_chain, a host-tier eviction that finds "
+        "the chain's hand-off ring full waits for the chain's puts to free "
+        "slots instead of dropping pages without putting them: a page not put "
+        "leaves a gap in its prefix's pool copy, where every later lookup of "
+        "that prefix stops. The waits hold up the executor, so they total at "
+        "most 10 s within any 20 s; beyond that, pages are dropped as without "
+        "this setting. Forced eviction's own host drops (forced eviction at "
+        "the host tier, and the best-effort tail shrink) never wait; the "
+        "capacity eviction a resize or defragmentation then runs waits like "
+        "any other.")
 
     local_reuse_backoff: Literal["off", "align"] = Field(
         "off",
@@ -3929,10 +3942,13 @@ class MooncakeStoreConfig(StrictBaseModel):
 
     @model_validator(mode="after")
     def _check_host_tier_chain(self) -> "MooncakeStoreConfig":
-        """An exclusive pool removes the copies of what the chain puts back."""
+        """An exclusive pool and a lossless hand-off both act on the chain's puts."""
         if self.exclusive_pool and not self.host_tier_chain:
             raise ValueError(
                 "mooncake_store.exclusive_pool needs host_tier_chain: true")
+        if self.host_drop_lossless and not self.host_tier_chain:
+            raise ValueError(
+                "mooncake_store.host_drop_lossless needs host_tier_chain: true")
         return self
 
     @field_validator("segment_size", "staging_buffer_bytes", mode="after")
