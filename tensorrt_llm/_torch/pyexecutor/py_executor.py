@@ -4932,7 +4932,8 @@ class PyExecutor:
                                         self.num_fetch_requests_cur_rank -
                                         counts[1])
         self.num_fetch_requests, self.num_fetch_requests_cur_rank = counts
-        self._hold_early_context_cancellations(cancel_ids_before)
+        if self.canceled_req_ids:
+            self._hold_early_context_cancellations(cancel_ids_before)
         self._adp_early_requests = [*self._adp_early_requests, *new_requests]
         self._adp_fetched_early = True
 
@@ -4945,15 +4946,19 @@ class PyExecutor:
         for its generation peer. _handle_canceled_requests, which runs first
         otherwise, would leave that wait behind.
         """
+        added = [
+            req_id for req_id in self.canceled_req_ids
+            if req_id not in cancel_ids_before
+        ]
+        # Without new cancellations the active requests are not read at all.
+        if not added:
+            return
         context_ids = {
             req.parent_request_id if req.is_child else req.py_request_id
             for req in self.active_requests
             if getattr(req, "is_context_only_request", False) is True
         }
-        held = [
-            req_id for req_id in self.canceled_req_ids
-            if req_id not in cancel_ids_before and req_id in context_ids
-        ]
+        held = [req_id for req_id in added if req_id in context_ids]
         if not held:
             return
         held_set = set(held)
